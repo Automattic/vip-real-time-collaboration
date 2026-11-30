@@ -1,9 +1,10 @@
 import { errorMonitor, type EventEmitter } from 'node:events';
 import { writeSync } from 'node:fs';
 
+import { JWT_SECRET } from './config';
+
 function redactCredentials( value: string ): string {
-	const secret = process.env.VIP_RTC_WS_AUTH_SECRET;
-	const redacted = secret ? value.split( secret ).join( '[REDACTED]' ) : value;
+	const redacted = JWT_SECRET ? value.split( JWT_SECRET ).join( '[REDACTED]' ) : value;
 	return redacted
 		.replace( /\bBearer\s+\S+/gi, 'Bearer [REDACTED]' )
 		.replace( /([?&](?:auth|token|access_token|jwt|authorization)=)[^\s&#]*/gi, '$1[REDACTED]' )

@@ -1,8 +1,11 @@
+import './test-env';
+
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { afterEach, it, mock } from 'node:test';
 
+import { JWT_SECRET } from './config';
 import { logServerError } from './error-logging';
 import { createMetricsServer } from './metrics';
 import { createRtcServer } from './server';
@@ -92,7 +95,7 @@ it( 'logs a real startup bind failure through the entry point and still exits', 
 
 it( 'logs errors from each HTTP server without consuming the error event', () => {
 	const lines = captureLogs();
-	const { server, wss } = createRtcServer( { jwtSecret: 'test-secret', connectionTimeout: 1_000 } );
+	const { server, wss } = createRtcServer( { connectionTimeout: 1_000 } );
 	const metricsServer = createMetricsServer();
 	const error = new Error( 'server test failure' );
 	try {
@@ -115,29 +118,31 @@ it( 'logs errors from each HTTP server without consuming the error event', () =>
 
 it( 'redacts credentials and excludes attached request data from structured logs', () => {
 	const lines = captureLogs();
-	const previousSecret = process.env.VIP_RTC_WS_AUTH_SECRET;
-	process.env.VIP_RTC_WS_AUTH_SECRET = 'private-test-secret';
-	try {
-		const error = Object.assign(
-			new Error(
-				'private-test-secret /_ws/room?auth=opaque-token Bearer bearer-token eyJhbGciOiJIUzI1NiJ9.payload.signature'
-			),
-			{ request: { headers: { authorization: 'private-request-data' } } }
-		);
-		logServerError( 'error', 'http_server_error', error );
-		assert.equal( lines.length, 1 );
-		assert.doesNotMatch(
-			lines.join( '' ),
-			/private-test-secret|opaque-token|bearer-token|eyJhbGci|private-request-data/
-		);
-		assert.match( lines.join( '' ), /\[REDACTED\]/ );
-	} finally {
-		if ( previousSecret === undefined ) {
-			delete process.env.VIP_RTC_WS_AUTH_SECRET;
-		} else {
-			process.env.VIP_RTC_WS_AUTH_SECRET = previousSecret;
-		}
-	}
+	assert.ok( JWT_SECRET );
+	const error = Object.assign(
+		new Error(
+			`${ JWT_SECRET } /_ws/room?auth=opaque-token Bearer bearer-token eyJhbGciOiJIUzI1NiJ9.payload.signature`
+		),
+		{ request: { headers: { authorization: 'private-request-data' } } }
+	);
+	logServerError( 'error', 'http_server_error', error );
+	assert.equal( lines.length, 1 );
+	assert.equal( lines.join( '' ).includes( JWT_SECRET ), false );
+	assert.doesNotMatch(
+		lines.join( '' ),
+		/opaque-token|bearer-token|eyJhbGci|private-request-data/
+	);
+	assert.match( lines.join( '' ), /\[REDACTED\]/ );
+} );
+
+it( 'writes through fs.writeSync so that tests can intercept the named import', () => {
+	const write = mock.method( fs, 'writeSync', () => 0 );
+	logServerError( 'error', 'http_server_error', new Error( 'mock proof' ) );
+	// A call count of 0 would mean the logger bypassed the mock and wrote to the real stderr.
+	assert.equal( write.mock.callCount(), 1 );
+	const [ fd, line ] = write.mock.calls[ 0 ]?.arguments ?? [];
+	assert.equal( fd, 2 );
+	assert.equal( ( JSON.parse( String( line ) ) as LogRecord ).error.message, 'mock proof' );
 } );
 
 it( 'does not replace the original failure when stderr is unavailable', () => {

@@ -1,3 +1,5 @@
+import './test-env';
+
 import { docs } from '@y/websocket-server/utils';
 import jwt from 'jsonwebtoken';
 import assert from 'node:assert';
@@ -8,6 +10,7 @@ import { afterEach, describe, it, mock } from 'node:test';
 import { register } from 'prom-client';
 import { WebSocket, type RawData } from 'ws';
 
+import { JWT_SECRET } from './config';
 import {
 	decodeMessage,
 	encodeMessage,
@@ -18,8 +21,6 @@ import { createRtcServer, type RtcServer } from './server';
 
 import type { Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-
-const JWT_SECRET = 'server-test-secret';
 
 function grant(
 	roomName: string,
@@ -62,7 +63,7 @@ let runningServer: RtcServer | undefined;
 const clients = new Set< WebSocket >();
 
 async function startServer( connectionTimeout = 60_000 ): Promise< string > {
-	runningServer = createRtcServer( { jwtSecret: JWT_SECRET, connectionTimeout } );
+	runningServer = createRtcServer( { connectionTimeout } );
 	runningServer.server.listen( 0, '127.0.0.1' );
 	await once( runningServer.server, 'listening' );
 	const address = runningServer.server.address() as AddressInfo;
