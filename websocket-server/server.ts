@@ -3,8 +3,9 @@ import http from 'node:http';
 import { WebSocketServer } from 'ws';
 
 import { isRequestAuthenticated, validateLegacyRoomPath } from './auth';
-import { CONNECTION_TIMEOUT_CLOSE, WEBSOCKET_CLOSE_CODES } from './config';
+import { CONNECTION_TIMEOUT_CLOSE, JWT_SECRET, WEBSOCKET_CLOSE_CODES } from './config';
 import { shouldAllowCollaborator, shouldAllowConnection } from './connection-limits';
+import { monitorServerErrors } from './error-logging';
 import {
 	recordConnectionClose,
 	recordConnectionFailure,
@@ -27,7 +28,6 @@ export interface RtcServer {
 }
 
 interface RtcServerOptions {
-	jwtSecret: string;
 	connectionTimeout: number;
 }
 
@@ -64,6 +64,7 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 		response.end( 'Not Found' );
 	} );
 
+	monitorServerErrors( server, 'http' );
 	setPersistence( new NoopPersistenceProvider() );
 
 	server.on( 'upgrade', ( request: IncomingMessage, socket: Duplex, head: Buffer ): void => {
@@ -75,7 +76,7 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 		}
 		const isMultiplex = protocols.includes( MULTIPLEX_SUBPROTOCOL );
 
-		const authResult = isRequestAuthenticated( request, options.jwtSecret );
+		const authResult = isRequestAuthenticated( request, JWT_SECRET );
 		if ( authResult.authenticated === false ) {
 			recordConnectionFailure( authResult.reason );
 			rejectHttpUpgrade( socket, '401 Unauthorized' );
@@ -123,7 +124,7 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 			} );
 
 			if ( ws.protocol === MULTIPLEX_SUBPROTOCOL ) {
-				new MultiplexSession( ws, request, initialGrant, options.jwtSecret ).start();
+				new MultiplexSession( ws, request, initialGrant, JWT_SECRET ).start();
 			} else {
 				setupWSConnection( ws, request, { docName: initialGrant.room_name } );
 			}

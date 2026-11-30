@@ -1,12 +1,16 @@
+import './test-env';
+
 import { docs } from '@y/websocket-server/utils';
 import jwt from 'jsonwebtoken';
 import assert from 'node:assert';
 import { EventEmitter, once } from 'node:events';
+import fs from 'node:fs';
 import net from 'node:net';
 import { afterEach, describe, it, mock } from 'node:test';
 import { register } from 'prom-client';
 import { WebSocket, type RawData } from 'ws';
 
+import { JWT_SECRET } from './config';
 import {
 	decodeMessage,
 	encodeMessage,
@@ -17,8 +21,6 @@ import { createRtcServer, type RtcServer } from './server';
 
 import type { Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-
-const JWT_SECRET = 'server-test-secret';
 
 function grant(
 	roomName: string,
@@ -61,7 +63,7 @@ let runningServer: RtcServer | undefined;
 const clients = new Set< WebSocket >();
 
 async function startServer( connectionTimeout = 60_000 ): Promise< string > {
-	runningServer = createRtcServer( { jwtSecret: JWT_SECRET, connectionTimeout } );
+	runningServer = createRtcServer( { connectionTimeout } );
 	runningServer.server.listen( 0, '127.0.0.1' );
 	await once( runningServer.server, 'listening' );
 	const address = runningServer.server.address() as AddressInfo;
@@ -174,6 +176,21 @@ afterEach( async () => {
 } );
 
 describe( 'WebSocket transport routing', () => {
+	it( 'closes a malformed client frame without logging a server failure', async () => {
+		const write = mock.method( fs, 'writeSync', () => 0 );
+		const baseUrl = await startServer();
+		const client = await connect(
+			baseUrl,
+			`/_ws/vip-rtc?auth=${ grant( 'site-7/post-malformed' ) }`,
+			MULTIPLEX_SUBPROTOCOL
+		);
+		const closed = once( client, 'close' );
+		client.send( 'invalid frame', { mask: false } );
+		const [ code ] = ( await closed ) as [ number, Buffer ];
+		assert.strictEqual( code, 1002 );
+		assert.strictEqual( write.mock.callCount(), 0 );
+	} );
+
 	it(
 		'rejects multiplex message waits and removes listeners when the client closes or errors',
 		{ timeout: 1_000 },
