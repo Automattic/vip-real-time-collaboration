@@ -90,13 +90,13 @@ it( 'logs a real startup bind failure through the entry point and still exits', 
 	assert.match( records[ 0 ]?.error.message ?? '', /EADDRINUSE/ );
 } );
 
-it( 'logs errors from each server without consuming the error event', () => {
+it( 'logs errors from each HTTP server without consuming the error event', () => {
 	const lines = captureLogs();
 	const { server, wss } = createRtcServer( { jwtSecret: 'test-secret', connectionTimeout: 1_000 } );
 	const metricsServer = createMetricsServer();
 	const error = new Error( 'server test failure' );
 	try {
-		for ( const emitter of [ server, wss, metricsServer ] as EventEmitter[] ) {
+		for ( const emitter of [ server, metricsServer ] as EventEmitter[] ) {
 			assert.throws(
 				() => emitter.emit( 'error', error ),
 				thrown => thrown === error
@@ -104,7 +104,7 @@ it( 'logs errors from each server without consuming the error event', () => {
 		}
 		assert.deepEqual(
 			lines.map( line => ( JSON.parse( line ) as LogRecord ).event ),
-			[ 'http_server_error', 'websocket_server_error', 'metrics_server_error' ]
+			[ 'http_server_error', 'metrics_server_error' ]
 		);
 	} finally {
 		wss.close();

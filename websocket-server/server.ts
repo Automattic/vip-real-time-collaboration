@@ -66,7 +66,6 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 	} );
 
 	monitorServerErrors( server, 'http' );
-	monitorServerErrors( wss, 'websocket' );
 	setPersistence( new NoopPersistenceProvider() );
 
 	server.on( 'upgrade', ( request: IncomingMessage, socket: Duplex, head: Buffer ): void => {

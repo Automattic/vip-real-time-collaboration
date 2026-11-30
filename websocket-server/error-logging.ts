@@ -43,10 +43,7 @@ export function logServerError( level: 'error' | 'fatal', event: string, error: 
 	}
 }
 
-export function monitorServerErrors(
-	server: EventEmitter,
-	component: 'http' | 'websocket' | 'metrics'
-): void {
+export function monitorServerErrors( server: EventEmitter, component: 'http' | 'metrics' ): void {
 	// An ordinary 'error' listener would consume errors that currently crash the process.
 	server.on( errorMonitor, ( error: unknown ) => {
 		logServerError( 'error', `${ component }_server_error`, error );
