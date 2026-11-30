@@ -10,6 +10,8 @@ defined( 'ABSPATH' ) || exit();
 
 /**
  * Handles WebSocket authentication for real-time collaboration.
+ *
+ * @psalm-suppress UnusedClass Used by AuthApiController.
  */
 final class WebSocketAuth {
 	/**

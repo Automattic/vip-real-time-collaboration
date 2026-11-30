@@ -24,6 +24,7 @@ final class SyncPermissions {
 	 *
 	 * @param string $sync_object_type The sync object type in format 'entity_kind/entity_name' (e.g., 'postType/Posts').
 	 * @param string $sync_object_id   The sync object ID (e.g., post ID).
+	 * @psalm-suppress PossiblyUnusedMethod Called by WebSocketAuth.
 	 */
 	public static function can_sync(
 		string $sync_object_type,
@@ -65,6 +66,7 @@ final class SyncPermissions {
 	 * Check if the current user is logged in and has a valid user ID.
 	 *
 	 * @return WP_Error|bool True if the user is logged in and has a valid user ID, otherwise a WP_Error.
+	 * @psalm-suppress UnusedMethod Called by can_sync().
 	 */
 	private static function check_current_user(): WP_Error|bool {
 		// Check if user is logged in
@@ -92,6 +94,7 @@ final class SyncPermissions {
 	 * Check sync permission for a specific post.
 	 *
 	 * @param string $post_id The post ID.
+	 * @psalm-suppress UnusedMethod Called by can_sync().
 	 */
 	private static function check_post_sync_permissions(
 		string $post_id
@@ -138,6 +141,7 @@ final class SyncPermissions {
 	 * @param string $entity_kind The Gutenberg entity kind (e.g., 'postType', 'root').
 	 * @param string $entity_name The Gutenberg entity name (e.g., 'post', 'site').
 	 * @param string $entity_id   The Gutenberg entity ID (e.g. '12' for postType).
+	 * @psalm-suppress UnusedMethod Called by can_sync().
 	 */
 	private static function check_custom_sync_permissions(
 		string $entity_kind,
