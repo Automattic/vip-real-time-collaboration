@@ -125,8 +125,19 @@ const CONNECTION_STABLE_RESET_DELAY_MS = 2000;
  */
 const ROOM_LIMIT_SETTLE_DELAY_MS = 1500;
 
-function getBackoffDelayInMs( attempts: number ): number {
-	return Math.min( 1000 * 2 ** attempts, WEBSOCKET_PROVIDER_MAX_BACKOFF_IN_MS );
+/**
+ * Each page makes its reconnect delays up to this fraction longer, by one
+ * random amount drawn when the page creates its connection. Clients that drop
+ * together come back spread out, while the rooms of one page keep retrying
+ * together. Delays never get shorter, so a struggling server never gets
+ * retries sooner.
+ */
+const MAX_RECONNECT_JITTER = 0.5;
+
+function getBackoffDelayInMs( attempts: number, reconnectJitter: number ): number {
+	const cappedDelayInMs = Math.min( 1000 * 2 ** attempts, WEBSOCKET_PROVIDER_MAX_BACKOFF_IN_MS );
+	// Apply the jitter after the cap, so that clients at the cap also spread out.
+	return cappedDelayInMs * ( 1 + reconnectJitter );
 }
 
 interface ConnectOptions {
@@ -134,6 +145,7 @@ interface ConnectOptions {
 	syncObjectType: string;
 	syncObjectId: string;
 	retryState: { attempts: number; eligible: boolean };
+	reconnectJitter: number;
 	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
 	waitBeforeRetry: ( delayInMs: number ) => Promise< void >;
 	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
@@ -150,6 +162,7 @@ function createConnect( {
 	syncObjectType,
 	syncObjectId,
 	retryState,
+	reconnectJitter,
 	fetchToken,
 	waitBeforeRetry,
 	onTokenFetchFailure,
@@ -163,7 +176,7 @@ function createConnect( {
 		}
 
 		if ( hasAttemptedConnect ) {
-			const backoffDelayInMs = getBackoffDelayInMs( retryState.attempts );
+			const backoffDelayInMs = getBackoffDelayInMs( retryState.attempts, reconnectJitter );
 			logger.warn(
 				`Attempting to reconnect to WebSocket in ${ Math.floor( backoffDelayInMs / 1000 ) }s...`
 			);
@@ -376,6 +389,8 @@ export function createWebSocketConnection(
 	const waitBeforeRetry =
 		dependencies.waitBeforeRetry ??
 		( ( delayInMs: number ) => new Promise( resolve => setTimeout( resolve, delayInMs ) ) );
+	// One jitter for every room on this page. See `MAX_RECONNECT_JITTER`.
+	const reconnectJitter = Math.random() * MAX_RECONNECT_JITTER;
 	const providerOptions: WebsocketProviderOptions = {
 		/**
 		 * Disable automatic connection to prevent websocket from attempting to connect
@@ -464,7 +479,7 @@ export function createWebSocketConnection(
 			// Create a typed event emitter for our custom sync-connection-status event.
 			const syncStatusEmitter = new SyncConnectionStatusEmitter();
 			const getRetryStatusFields = () => ( {
-				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts ),
+				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts, reconnectJitter ),
 				backgroundRetriesFailed: retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD,
 			} );
 			const handleTokenFetchFailure = ( errorCode: ConnectionError[ 'code' ] ): void => {
@@ -596,6 +611,7 @@ export function createWebSocketConnection(
 				syncObjectType: objectType,
 				syncObjectId: objectId ?? 'collection',
 				retryState,
+				reconnectJitter,
 				fetchToken,
 				waitBeforeRetry,
 				onTokenFetchFailure: handleTokenFetchFailure,

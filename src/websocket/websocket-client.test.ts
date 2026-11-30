@@ -32,6 +32,8 @@ beforeEach( () => {
 	authFetchCount = 0;
 	FakePhysicalWebSocket.instances = [];
 	activeContexts = [];
+	// Pin the reconnect jitter to its minimum so that tests can assert exact delays.
+	mock.method( Math, 'random', () => 0 );
 } );
 
 afterEach( () => {
