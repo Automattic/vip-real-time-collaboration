@@ -214,22 +214,27 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		firstBackoff();
 		await Promise.resolve();
 		await Promise.resolve();
-
-		const retryingStatus = lastStatus( context.statuses );
-		assert.strictEqual( retryingStatus.status, 'disconnected' );
-		assert.strictEqual( retryingStatus.error?.code, 'unknown-error' );
-		assert.strictEqual( retryingStatus.willAutoRetryInMs, 4000 );
-		assert.strictEqual( retryingStatus.backgroundRetriesFailed, false );
-
 		const secondBackoff = finishBackoffs[ 1 ];
 		assert.ok( secondBackoff );
 		secondBackoff();
 		await Promise.resolve();
 		await Promise.resolve();
 
+		const retryingStatus = lastStatus( context.statuses );
+		assert.strictEqual( retryingStatus.status, 'disconnected' );
+		assert.strictEqual( retryingStatus.error?.code, 'unknown-error' );
+		assert.strictEqual( retryingStatus.willAutoRetryInMs, 8000 );
+		assert.strictEqual( retryingStatus.backgroundRetriesFailed, false );
+
+		const thirdBackoff = finishBackoffs[ 2 ];
+		assert.ok( thirdBackoff );
+		thirdBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+
 		const exhaustedStatus = lastStatus( context.statuses );
 		assert.strictEqual( exhaustedStatus.status, 'disconnected' );
-		assert.strictEqual( exhaustedStatus.willAutoRetryInMs, 8000 );
+		assert.strictEqual( exhaustedStatus.willAutoRetryInMs, 15000 );
 		assert.strictEqual( exhaustedStatus.backgroundRetriesFailed, true );
 		destroyProvider( context );
 	} );
@@ -299,14 +304,19 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			secondBackoff();
 			await Promise.resolve();
 			await Promise.resolve();
+			const thirdBackoff = finishBackoffs[ 2 ];
+			assert.ok( thirdBackoff );
+			thirdBackoff();
+			await Promise.resolve();
+			await Promise.resolve();
 
 			const failure = lastStatus( context.statuses );
 			assert.strictEqual( failure.status, 'disconnected' );
 			assert.strictEqual( failure.error?.code, 'authentication-failed' );
 			assert.strictEqual( failure.backgroundRetriesFailed, true );
-			assert.strictEqual( failure.willAutoRetryInMs, 8000 );
-			assert.strictEqual( fetchCount, 3 );
-			assert.strictEqual( finishBackoffs.length, 3 );
+			assert.strictEqual( failure.willAutoRetryInMs, 15000 );
+			assert.strictEqual( fetchCount, 4 );
+			assert.strictEqual( finishBackoffs.length, 4 );
 			destroyProvider( context );
 		} );
 	}

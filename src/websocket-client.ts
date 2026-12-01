@@ -104,11 +104,11 @@ function logInspectUrl( provider: WebsocketProvider ): void {
 }
 
 /**
- * Number of consecutive failed reconnect attempts after which the provider
- * signals `backgroundRetriesFailed: true` so Gutenberg's default disconnection
- * modal becomes visible.
+ * Reconnect attempt count at which the provider signals
+ * `backgroundRetriesFailed: true` so Gutenberg's default disconnection modal
+ * becomes visible. Counts start at 1, so this allows three failed retries.
  */
-const BACKGROUND_RETRIES_FAILED_THRESHOLD = 3;
+const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
 
 /**
  * y-websocket emits `status: 'connected'` on raw WebSocket open before the
@@ -554,7 +554,7 @@ export function createWebSocketConnection(
 						clearTimeout( attemptsResetTimerId );
 					}
 					attemptsResetTimerId = setTimeout( () => {
-						retryState.attempts = 0;
+						retryState.attempts = 1;
 						attemptsResetTimerId = null;
 					}, CONNECTION_STABLE_RESET_DELAY_MS );
 				} else if ( attemptsResetTimerId !== null ) {
