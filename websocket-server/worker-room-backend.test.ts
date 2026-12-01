@@ -27,6 +27,12 @@ const WORKER_COUNT = 2;
 // More rooms than workers, so that each worker holds at least one room.
 const ROOMS = Array.from( { length: 8 }, ( _unused, index ) => `site-7/postType/post-${ index }` );
 
+function roomAt( index: number ): string {
+	const room = ROOMS[ index ];
+	assert.ok( room );
+	return room;
+}
+
 function grant( room: string, clientId: string, userId: number ): string {
 	return jwt.sign(
 		{
@@ -64,7 +70,7 @@ class TestClient {
 	) {}
 
 	public async connect( baseUrl: string ): Promise< void > {
-		const auth = grant( ROOMS[ 0 ], this.clientId, this.userId );
+		const auth = grant( roomAt( 0 ), this.clientId, this.userId );
 		this.socket = new WebSocket( `${ baseUrl }/_ws/vip-rtc?auth=${ auth }`, MULTIPLEX_SUBPROTOCOL );
 		this.socket.on( 'message', data => this.handleMessage( data as Uint8Array ) );
 		await once( this.socket, 'open' );
@@ -206,7 +212,7 @@ describe( 'worker room backend', () => {
 		);
 
 		// A later update reaches the other client through the fan-out of the room.
-		const room = ROOMS[ 3 ];
+		const room = roomAt( 3 );
 		reader.documents.get( room )?.getText( 'content' ).insert( 0, 'more ' );
 		await waitFor(
 			() => writer.documents.get( room )?.getText( 'content' ).toJSON() === `more text of ${ room }`
@@ -226,7 +232,7 @@ describe( 'worker room backend', () => {
 	} );
 
 	it( 'does not deliver room updates to a client that unsubscribed', async () => {
-		const room = ROOMS[ 0 ];
+		const room = roomAt( 0 );
 		const writer = await connectClient( 'client-writer', 1 );
 		const reader = await connectClient( 'client-reader', 2 );
 		const writerText = writer.subscribe( room ).getText( 'content' );

@@ -216,6 +216,9 @@ export function createWorkerRoomBackend( workerCount: number ): WorkerRoomBacken
 	return {
 		createConnection( room, handlers ) {
 			const worker = workers[ hashRoom( room ) % workers.length ];
+			if ( ! worker ) {
+				throw new Error( 'The worker room backend has no workers' );
+			}
 			return worker.createConnection( room, handlers );
 		},
 		isHealthy() {
