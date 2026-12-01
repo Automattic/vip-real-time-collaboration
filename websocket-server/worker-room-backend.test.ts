@@ -5,7 +5,7 @@ import jwt from 'jsonwebtoken';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import { join } from 'node:path';
@@ -48,8 +48,11 @@ function grant( room: string, clientId: string, userId: number ): string {
 	);
 }
 
-async function waitFor( condition: () => boolean | Promise< boolean > ): Promise< void > {
-	for ( let attempt = 0; attempt < 400; attempt += 1 ) {
+async function waitFor(
+	condition: () => boolean | Promise< boolean >,
+	timeout = 2000
+): Promise< void > {
+	for ( let attempt = 0; attempt < timeout / 5; attempt += 1 ) {
 		// eslint-disable-next-line no-await-in-loop -- poll with a bound.
 		if ( await condition() ) {
 			return;
@@ -279,6 +282,51 @@ function parseLogRecords( lines: string[] ): WorkerLogRecord[] {
 		.map( line => JSON.parse( line ) as WorkerLogRecord );
 }
 
+/** Run a script with a worker room backend in its own process, because a worker failure can stop the process. */
+function runChild( script: string, nodeOptions = '' ): SpawnSyncReturns< string > {
+	// Reuse the test runner's loader, including when npm runs tsx from its cache.
+	const loaderArgs = process.execArgv.flatMap( ( arg, index ) =>
+		arg === '--require' || arg === '--import' ? process.execArgv.slice( index, index + 2 ) : []
+	);
+	const child = spawnSync(
+		process.execPath,
+		[
+			...loaderArgs,
+			'--eval',
+			`
+			process.env.VIP_RTC_WS_AUTH_SECRET = 'test-secret';
+			const { createWorkerRoomBackend } = require('./worker-room-backend.ts');
+			const handlers = { send() {}, onClose() {}, pause() {}, resume() {} };
+			${ script }
+			`,
+		],
+		{
+			cwd: __dirname,
+			encoding: 'utf8',
+			timeout: 60_000,
+			env: { ...process.env, NODE_OPTIONS: nodeOptions },
+		}
+	);
+	assert.ifError( child.error );
+	return child;
+}
+
+// Fills the heap of a worker that has a limit of 128 MB, and prints the peak memory of the process.
+// The memory is free again when the worker has failed, so the script samples it while the worker runs.
+const OUT_OF_MEMORY_SCRIPT = `
+	const backend = createWorkerRoomBackend( 1, { maxHeapMb: 128, workerPath: './test-room-worker.ts' } );
+	let peak = 0;
+	setInterval( () => { peak = Math.max( peak, process.memoryUsage().rss ); }, 10 );
+	backend.createConnection( 'oom', { ...handlers, onClose: () => {
+		console.log( 'peak_rss_mb=' + Math.round( peak / 1048576 ) );
+		process.exit( 0 );
+	} } ).open();
+`;
+
+function peakRssMb( stdout: string ): number {
+	return Number( /peak_rss_mb=(\d+)/.exec( stdout )?.[ 1 ] );
+}
+
 describe( 'worker replacement', () => {
 	let backend: WorkerRoomBackend;
 	let rtcServer: RtcServer;
@@ -286,13 +334,17 @@ describe( 'worker replacement', () => {
 	const testClients: TestClient[] = [];
 
 	// One worker, so that the faulty room and the healthy room share it.
-	async function startServer( stallTimeout?: number ): Promise< string > {
+	async function startServer( stallTimeout?: number, maxHeapMb?: number ): Promise< string > {
 		logLines = [];
 		mock.method( fs, 'writeSync', ( _fd: number, line: string ) => {
 			logLines.push( line );
 			return Buffer.byteLength( line );
 		} );
-		backend = createWorkerRoomBackend( 1, { stallTimeout, workerPath: FAULTY_WORKER_PATH } );
+		backend = createWorkerRoomBackend( 1, {
+			stallTimeout,
+			maxHeapMb,
+			workerPath: FAULTY_WORKER_PATH,
+		} );
 		rtcServer = createRtcServer( { connectionTimeout: 60_000, roomBackend: backend } );
 		rtcServer.server.listen( 0, '127.0.0.1' );
 		await once( rtcServer.server, 'listening' );
@@ -314,12 +366,14 @@ describe( 'worker replacement', () => {
 		mock.restoreAll();
 	} );
 
-	for ( const [ fault, event, stallTimeout ] of [
-		[ 'crash', 'room_worker_failed', undefined ],
-		[ 'stall', 'room_worker_stalled', 1500 ],
+	for ( const [ fault, event, stallTimeout, maxHeapMb, errorPattern ] of [
+		[ 'crash', 'room_worker_failed', undefined, undefined, /Test worker failure/ ],
+		[ 'stall', 'room_worker_stalled', 1500, undefined, /sent no reply/ ],
+		// The worker reaches its own heap limit. The main thread and its sockets continue.
+		[ 'oom', 'room_worker_failed', undefined, 128, /memory limit/ ],
 	] as const ) {
 		it( `replaces a worker after a ${ fault } and lets its clients subscribe again`, async () => {
-			const baseUrl = await startServer( stallTimeout );
+			const baseUrl = await startServer( stallTimeout, maxHeapMb );
 			const room = roomAt( 0 );
 			const writer = await connectClient( baseUrl, 'client-writer' );
 			const reader = await connectClient( baseUrl, 'client-reader' );
@@ -342,6 +396,7 @@ describe( 'worker replacement', () => {
 			assert.strictEqual( records[ 0 ]?.worker, '0' );
 			assert.strictEqual( records[ 0 ]?.failures, 1 );
 			assert.strictEqual( records[ 0 ]?.lost_room_connections, 3 );
+			assert.match( records[ 0 ]?.error.message ?? '', errorPattern );
 
 			// The new worker has no document. The writer subscribes again and sends its own copy.
 			const rejoinedReader = await connectClient( baseUrl, 'client-rejoined' );
@@ -352,32 +407,12 @@ describe( 'worker replacement', () => {
 	}
 
 	it( 'stops the process when a worker fails after five restarts', () => {
-		// Reuse the test runner's loader, including when npm runs tsx from its cache.
-		const loaderArgs = process.execArgv.flatMap( ( arg, index ) =>
-			arg === '--require' || arg === '--import' ? process.execArgv.slice( index, index + 2 ) : []
-		);
-		const child = spawnSync(
-			process.execPath,
-			[
-				...loaderArgs,
-				'--eval',
-				`
-				process.env.VIP_RTC_WS_AUTH_SECRET = 'test-secret';
-				const { createWorkerRoomBackend } = require('./worker-room-backend.ts');
-				const backend = createWorkerRoomBackend( 1, { workerPath: './test-room-worker.ts' } );
-				const crash = () =>
-					backend.createConnection( 'crash', { send() {}, onClose: () => setImmediate( crash ) } ).open();
-				crash();
-				`,
-			],
-			{
-				cwd: __dirname,
-				encoding: 'utf8',
-				timeout: 30_000,
-				env: { ...process.env, NODE_OPTIONS: '' },
-			}
-		);
-		assert.ifError( child.error );
+		const child = runChild( `
+			const backend = createWorkerRoomBackend( 1, { workerPath: './test-room-worker.ts' } );
+			const crash = () =>
+				backend.createConnection( 'crash', { ...handlers, onClose: () => setImmediate( crash ) } ).open();
+			crash();
+		` );
 		assert.strictEqual( child.status, 1, child.stderr );
 
 		const records = parseLogRecords( child.stderr.split( '\n' ) );
@@ -385,7 +420,46 @@ describe( 'worker replacement', () => {
 			records.map( record => record.failures ),
 			[ 1, 2, 3, 4, 5, 6 ]
 		);
-		assert.match( child.stderr, /Room worker 0 was restarted 5 times and failed again/ );
+		assert.match( child.stderr, /Room worker 0 was restarted 5 times in \d+ ms and failed again/ );
+	} );
+
+	it( 'does not count failures that are older than the restart window', () => {
+		const child = runChild( `
+			const backend = createWorkerRoomBackend( 1, { restartWindow: 1, workerPath: './test-room-worker.ts' } );
+			let crashes = 0;
+			const crash = () => {
+				if ( crashes === 8 ) {
+					process.exit( 0 );
+				}
+				crashes += 1;
+				backend.createConnection( 'crash', { ...handlers, onClose: () => setTimeout( crash, 5 ) } ).open();
+			};
+			crash();
+		` );
+		assert.strictEqual( child.status, 0, child.stderr );
+		assert.deepStrictEqual(
+			parseLogRecords( child.stderr.split( '\n' ) ).map( record => record.failures ),
+			[ 1, 1, 1, 1, 1, 1, 1, 1 ]
+		);
+	} );
+
+	it( 'limits the heap of a worker', () => {
+		const child = runChild( OUT_OF_MEMORY_SCRIPT );
+		assert.strictEqual( child.status, 0, child.stderr );
+		assert.ok( peakRssMb( child.stdout ) < 600, child.stdout );
+		assert.match( child.stderr, /memory limit/ );
+		assert.doesNotMatch( child.stderr, /--max-old-space-size is set/ );
+	} );
+
+	it( 'warns when --max-old-space-size replaces the heap limit of the workers', () => {
+		// V8 applies the flag to each worker in place of the worker's own limit of
+		// 128 MB. The worker grows to the size of the flag before it fails. It
+		// still fails alone: the process continues and replaces the worker.
+		const child = runChild( OUT_OF_MEMORY_SCRIPT, '--max-old-space-size=1000' );
+		assert.strictEqual( child.status, 0, child.stderr );
+		assert.ok( peakRssMb( child.stdout ) > 800, child.stdout );
+		assert.match( child.stderr, /memory limit/ );
+		assert.match( child.stderr, /--max-old-space-size is set/ );
 	} );
 } );
 
@@ -404,5 +478,182 @@ describe( 'server shutdown', () => {
 		assert.strictEqual( client.physicalCloseCode, 4001 );
 		assert.strictEqual( rtcServer.wss.clients.size, 0 );
 		assert.strictEqual( rtcServer.server.listening, false );
+	} );
+} );
+
+function updateMessage( characters: number ): Uint8Array {
+	const document = new Y.Doc();
+	document.getText( 'content' ).insert( 0, 'x'.repeat( characters ) );
+	const encoder = encoding.createEncoder();
+	encoding.writeVarUint( encoder, MESSAGE_SYNC );
+	encoding.writeVarUint( encoder, SYNC_UPDATE );
+	encoding.writeVarUint8Array( encoder, Y.encodeStateAsUpdate( document ) );
+	return encoding.toUint8Array( encoder );
+}
+
+describe( 'worker backpressure', () => {
+	let backend: WorkerRoomBackend;
+	const events = { pauses: 0, resumes: 0, closes: 0 };
+	const handlers = {
+		send: () => undefined,
+		onClose: () => {
+			events.closes += 1;
+		},
+		pause: () => {
+			events.pauses += 1;
+		},
+		resume: () => {
+			events.resumes += 1;
+		},
+	};
+
+	// The `slow` room of the test worker takes 200 ms for each payload, and each payload has about 600 bytes.
+	before( () => {
+		backend = createWorkerRoomBackend( 1, {
+			maxPendingBytes: 1000,
+			workerPath: FAULTY_WORKER_PATH,
+		} );
+	} );
+
+	afterEach( () => {
+		events.pauses = 0;
+		events.resumes = 0;
+		events.closes = 0;
+	} );
+
+	after( () => backend.close() );
+
+	it( 'pauses a connection above the byte limit and resumes it at half the limit', async () => {
+		const payload = updateMessage( 600 );
+		const connection = backend.createConnection( 'site-7/postType/slow-1', handlers );
+		connection.open();
+
+		connection.receive( payload );
+		assert.strictEqual( events.pauses, 0 );
+		connection.receive( payload );
+		assert.strictEqual( events.pauses, 1 );
+		connection.receive( payload );
+		assert.strictEqual( events.pauses, 1 );
+		assert.strictEqual( events.resumes, 0 );
+
+		await waitFor( () => events.resumes === 1 );
+		assert.strictEqual( events.closes, 0 );
+		connection.close();
+		assert.deepStrictEqual( events, { pauses: 1, resumes: 1, closes: 1 } );
+	} );
+
+	it( 'closes a connection that sends more at four times the byte limit', () => {
+		const payload = updateMessage( 600 );
+		const connection = backend.createConnection( 'site-7/postType/slow-2', handlers );
+		connection.open();
+
+		for ( let count = 0; count < 7; count += 1 ) {
+			connection.receive( payload );
+		}
+		assert.strictEqual( events.closes, 0 );
+		// About 4,300 bytes are pending now, which is more than four times 1,000.
+		connection.receive( payload );
+
+		// The close also ends the pause, so that the socket can read its other rooms.
+		assert.deepStrictEqual( events, { pauses: 1, resumes: 1, closes: 1 } );
+	} );
+} );
+
+describe( 'worker readiness and shutdown', () => {
+	let backend: WorkerRoomBackend;
+	let rtcServer: RtcServer;
+	let port: number;
+
+	async function startServer( options = {} ): Promise< void > {
+		backend = createWorkerRoomBackend( 1, { workerPath: FAULTY_WORKER_PATH, ...options } );
+		rtcServer = createRtcServer( { connectionTimeout: 60_000, roomBackend: backend } );
+		rtcServer.server.listen( 0, '127.0.0.1' );
+		await once( rtcServer.server, 'listening' );
+		port = ( rtcServer.server.address() as AddressInfo ).port;
+	}
+
+	async function status( path: string ): Promise< number > {
+		return ( await fetch( `http://127.0.0.1:${ port }${ path }` ) ).status;
+	}
+
+	async function pendingRequests(): Promise< number > {
+		const values = await metricValues( 'wpvip_rtc_room_worker_pending_requests' );
+		return values.reduce( ( total, value ) => total + value.value, 0 );
+	}
+
+	afterEach( async () => {
+		rtcServer.wss.close();
+		if ( rtcServer.server.listening ) {
+			await new Promise< void >( resolve => rtcServer.server.close( () => resolve() ) );
+		}
+		await backend.close();
+	} );
+
+	it( 'is not ready until each worker has loaded', async () => {
+		await startServer();
+
+		// The worker thread cannot load before this first request.
+		assert.strictEqual( backend.isReady(), false );
+		assert.deepStrictEqual( [ await status( '/ready' ), await status( '/health' ) ], [ 503, 200 ] );
+
+		await waitFor( () => backend.isReady() );
+		assert.strictEqual( await status( '/ready' ), 200 );
+	} );
+
+	it( 'delivers an edit that waits for a worker before it closes the sockets', async () => {
+		await startServer();
+		const room = 'site-7/postType/slow-3';
+		const writer = new TestClient( 'client-writer', 1 );
+		const reader = new TestClient( 'client-reader', 2 );
+		await writer.connect( `ws://127.0.0.1:${ port }` );
+		await reader.connect( `ws://127.0.0.1:${ port }` );
+		const writerText = writer.subscribe( room ).getText( 'content' );
+		const readerText = reader.subscribe( room ).getText( 'content' );
+		writerText.insert( 0, 'first' );
+		await waitFor( () => readerText.toJSON() === 'first' );
+		await waitFor( async () => ( await pendingRequests() ) === 0 );
+
+		writerText.insert( 0, 'late ' );
+		await waitFor( async () => ( await pendingRequests() ) > 0 );
+		await closeRtcServer( rtcServer, 5000, backend );
+
+		await waitFor( () => reader.physicalCloseCode !== undefined );
+		assert.strictEqual( readerText.toJSON(), 'late first' );
+		assert.deepStrictEqual(
+			[ writer.physicalCloseCode, reader.physicalCloseCode ],
+			[ 4001, 4001 ]
+		);
+	} );
+
+	it( 'pauses a socket that sends faster than its worker and loses no edit', async () => {
+		// Each edit has about 115 bytes. The five edits arrive together, so the
+		// pause starts at the third, and the total stays below the close limit of 1,200.
+		await startServer( { maxPendingBytes: 300 } );
+		const room = 'site-7/postType/slow-4';
+		const writer = new TestClient( 'client-writer', 1 );
+		const reader = new TestClient( 'client-reader', 2 );
+		await writer.connect( `ws://127.0.0.1:${ port }` );
+		await reader.connect( `ws://127.0.0.1:${ port }` );
+		let pauses = 0;
+		for ( const socket of rtcServer.wss.clients ) {
+			const pause = socket.pause.bind( socket );
+			socket.pause = () => {
+				pauses += 1;
+				pause();
+			};
+		}
+		const writerText = writer.subscribe( room ).getText( 'content' );
+		const readerText = reader.subscribe( room ).getText( 'content' );
+
+		for ( let count = 0; count < 5; count += 1 ) {
+			writerText.insert( 0, 'edit '.repeat( 20 ) );
+		}
+
+		// The slow room takes 200 ms for each payload.
+		await waitFor( () => readerText.toJSON() === 'edit '.repeat( 100 ), 10_000 );
+		assert.ok( pauses > 0 );
+		await waitFor( () => Array.from( rtcServer.wss.clients ).every( socket => ! socket.isPaused ) );
+		await writer.close();
+		await reader.close();
 	} );
 } );

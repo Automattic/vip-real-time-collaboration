@@ -1,6 +1,7 @@
 import { docs, setupWSConnection } from '@y/websocket-server/utils';
 
-import { RoomWebSocket, type RoomSender } from './room-websocket';
+import { encodeMessage } from './protocol';
+import { RoomWebSocket } from './room-websocket';
 
 import type { IncomingMessage } from 'node:http';
 import type { WebSocket } from 'ws';
@@ -14,11 +15,24 @@ export interface RoomWorkResult {
 
 export type RoomWorkCallback = ( result: RoomWorkResult ) => void;
 
+/** One encoded multiplex `data` message for a client. A fan-out gives the same object to each connection of a room. */
+export interface RoomFrame {
+	data: Uint8Array;
+	/** The payload size, when the payload is a sync step 2 reply. */
+	syncReplyBytes?: number;
+}
+
 export interface RoomConnectionHandlers {
-	/** Send one y-websocket payload to the client. */
-	send: RoomSender;
+	/** Send one frame to the client. */
+	send: ( frame: RoomFrame, callback?: ( error?: Error ) => void ) => void;
 	/** The connection closed, either through `close()` or because the room closed it. */
 	onClose: () => void;
+	/**
+	 * Stop and restart reading from the client. A backend that falls behind
+	 * calls `pause`, and it calls `resume` one time for each `pause`.
+	 */
+	pause: () => void;
+	resume: () => void;
 }
 
 /**
@@ -38,16 +52,42 @@ export interface RoomConnection {
 /** Holds the Yjs documents and runs the y-websocket protocol for each room. */
 export interface RoomBackend {
 	createConnection( room: string, handlers: RoomConnectionHandlers ): RoomConnection;
+	/** False while the backend cannot yet serve rooms. A backend without this method is always ready. */
+	isReady?(): boolean;
+	/** Resolves when the backend has no room work pending, or after `timeout` milliseconds. */
+	drain?( timeout: number ): Promise< void >;
 }
 
 function roomConnectionCount( room: string ): number {
 	return docs.get( room )?.conns.size ?? 0;
 }
 
+// y-websocket-server broadcasts by passing the same payload object to each
+// connection of a room. Keeping the frame of each payload object encodes one
+// broadcast one time. The entry goes away with the payload.
+const frames = new WeakMap< Uint8Array, { room: string; frame: RoomFrame } >();
+
+function encodeFrame( room: string, payload: Uint8Array ): RoomFrame {
+	const cached = frames.get( payload );
+	if ( cached?.room === room ) {
+		return cached.frame;
+	}
+	const frame: RoomFrame = { data: encodeMessage( { type: 'data', room, payload } ) };
+	// A y-websocket sync message starts with byte 0, and sync step 2 has type 1.
+	// The server sends sync step 2 only in reply to a client's sync step 1.
+	if ( payload[ 0 ] === 0 && payload[ 1 ] === 1 ) {
+		frame.syncReplyBytes = payload.byteLength;
+	}
+	frames.set( payload, { room, frame } );
+	return frame;
+}
+
 /** Holds each room in the calling thread. */
 export const localRoomBackend: RoomBackend = {
 	createConnection( room, { send, onClose } ) {
-		const roomSocket = new RoomWebSocket( send );
+		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
+			send( encodeFrame( room, payload ), callback );
+		} );
 		roomSocket.once( 'close', onClose );
 
 		const measure = ( work: () => void, onDone?: RoomWorkCallback ): void => {

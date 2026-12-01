@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { WebSocket } from 'ws';
 
 type SendCallback = ( error?: Error ) => void;
-export type RoomSender = ( payload: Uint8Array, callback?: SendCallback ) => void;
+type RoomSender = ( payload: Uint8Array, callback?: SendCallback ) => void;
 
 /** A room-scoped WebSocket-compatible transport for y-websocket-server. */
 export class RoomWebSocket extends EventEmitter {

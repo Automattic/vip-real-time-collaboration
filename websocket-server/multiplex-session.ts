@@ -18,7 +18,9 @@ import {
 	recordRoomConnectionClose,
 	recordRoomOpen,
 	recordSyncReplyBytes,
+	type MessageType,
 	type RoomConnectionCloseReason,
+	type RoomLabels,
 } from './metrics';
 import { startPhysicalHeartbeat } from './physical-heartbeat';
 import { decodeMessage, encodeMessage, type ProtocolMessage } from './protocol';
@@ -78,6 +80,29 @@ function logSlowMessage( details: Record< string, number | string > ): void {
 	suppressedSlowMessages = 0;
 }
 
+/** Returns a function that records the duration of one message and logs the message when it was slow. */
+function createMessageRecorder(
+	type: MessageType,
+	room: string,
+	byteLength: number,
+	roomLabels: RoomLabels
+): ( durationSeconds: number, roomConnections: number ) => void {
+	return ( durationSeconds, roomConnections ) => {
+		recordMessageDuration( type, roomLabels, durationSeconds );
+
+		// The metric cannot name the room, so log slow messages with their room.
+		if ( durationSeconds >= SLOW_MESSAGE_SECONDS ) {
+			logSlowMessage( {
+				room,
+				type,
+				bytes: byteLength,
+				duration_ms: Math.round( durationSeconds * 1000 ),
+				room_connections: roomConnections,
+			} );
+		}
+	};
+}
+
 /** Owns the authorized logical-room adapters carried by one physical socket. */
 export class MultiplexSession {
 	private readonly rooms = new Map< string, RoomConnection >();
@@ -85,6 +110,7 @@ export class MultiplexSession {
 	private readonly expectedRoomCloses = new Map< RoomConnection, RoomConnectionCloseReason >();
 	private authorizationBypassAttempts = 0;
 	private peakRoomCount = 0;
+	private pauseCount = 0;
 	private started = false;
 
 	public constructor(
@@ -134,41 +160,33 @@ export class MultiplexSession {
 		// dispatch returns, so the dispatch time covers all work for the message.
 		// A worker backend reports the room work later, and that time is added.
 		const wasSubscribed = this.rooms.has( message.room );
-		let roomWork: RoomWorkResult | undefined;
-		let onRoomWorkDone: RoomWorkCallback = result => {
-			roomWork = result;
-		};
+		const roomWork: { result?: RoomWorkResult; onDone?: RoomWorkCallback } = {};
 		const startTime = performance.now();
-		const startedRoomWork = this.dispatchMessage( message, result => onRoomWorkDone( result ) );
+		const startedRoomWork = this.dispatchMessage( message, result => {
+			if ( roomWork.onDone ) {
+				roomWork.onDone( result );
+			} else {
+				roomWork.result = result;
+			}
+		} );
 		const dispatchSeconds = ( performance.now() - startTime ) / 1000;
 
 		// Only label rooms that this session subscribed to. A room without a grant
 		// is not a real room of that kind.
 		const isSubscribed = wasSubscribed || this.rooms.has( message.room );
-		const type = getMessageType( message );
-		const record = ( durationSeconds: number, roomConnections: number ): void => {
-			recordMessageDuration(
-				type,
-				isSubscribed ? getRoomLabels( message.room ) : UNKNOWN_ROOM_LABELS,
-				durationSeconds
-			);
+		const record = createMessageRecorder(
+			getMessageType( message ),
+			message.room,
+			bytes.byteLength,
+			isSubscribed ? getRoomLabels( message.room ) : UNKNOWN_ROOM_LABELS
+		);
 
-			// The metric cannot name the room, so log slow messages with their room.
-			if ( durationSeconds >= SLOW_MESSAGE_SECONDS ) {
-				logSlowMessage( {
-					room: message.room,
-					type,
-					bytes: bytes.byteLength,
-					duration_ms: Math.round( durationSeconds * 1000 ),
-					room_connections: roomConnections,
-				} );
-			}
-		};
-
-		if ( roomWork ) {
-			record( dispatchSeconds, roomWork.roomConnections );
+		if ( roomWork.result ) {
+			record( dispatchSeconds, roomWork.result.roomConnections );
 		} else if ( startedRoomWork ) {
-			onRoomWorkDone = result =>
+			// A worker backend keeps this callback until the worker replies. It must
+			// not refer to `bytes` or `message`, or the frame would stay in memory.
+			roomWork.onDone = result =>
 				record( dispatchSeconds + result.durationSeconds, result.roomConnections );
 		} else {
 			record( dispatchSeconds, 0 );
@@ -221,6 +239,22 @@ export class MultiplexSession {
 		this.physical.close( code, reason );
 	}
 
+	// Rooms of this socket can belong to different workers. Reading stops while
+	// any of them asks for a pause.
+	private readonly pausePhysical = (): void => {
+		this.pauseCount += 1;
+		if ( this.pauseCount === 1 && this.physical.readyState === WebSocket.OPEN ) {
+			this.physical.pause();
+		}
+	};
+
+	private readonly resumePhysical = (): void => {
+		this.pauseCount -= 1;
+		if ( this.pauseCount === 0 && this.physical.readyState === WebSocket.OPEN ) {
+			this.physical.resume();
+		}
+	};
+
 	private readonly handlePhysicalSendError = (): void => {
 		this.cleanupRooms();
 		if ( this.physical.readyState === WebSocket.OPEN ) {
@@ -229,9 +263,13 @@ export class MultiplexSession {
 	};
 
 	private sendPhysicalMessage(
-		message: Extract< ProtocolMessage, { type: 'subscribed' | 'room_closed' | 'data' } >,
-		callback?: ( error?: Error ) => void
+		message: Extract< ProtocolMessage, { type: 'subscribed' | 'room_closed' } >
 	): boolean {
+		return this.sendPhysical( () => encodeMessage( message ) );
+	}
+
+	/** Send one frame. `getData` runs inside the error handling, so a failed encode closes the socket. */
+	private sendPhysical( getData: () => Uint8Array, callback?: ( error?: Error ) => void ): boolean {
 		let completed = false;
 		let failed = false;
 		const complete = ( error?: Error ): void => {
@@ -247,7 +285,7 @@ export class MultiplexSession {
 		};
 
 		try {
-			this.physical.send( encodeMessage( message ), { binary: true }, complete );
+			this.physical.send( getData(), { binary: true }, complete );
 		} catch ( error ) {
 			if ( completed ) {
 				throw error;
@@ -301,14 +339,15 @@ export class MultiplexSession {
 	private addRoom( room: string, onDone: RoomWorkCallback ): boolean {
 		const roomLabels = getRoomLabels( room );
 		const roomConnection = this.backend.createConnection( room, {
-			send: ( payload, callback ) => {
-				const message = { type: 'data' as const, room, payload };
-				// The server sends sync step 2 only in reply to a client's sync step 1.
-				if ( getMessageType( message ) === 'sync_step2' ) {
-					recordSyncReplyBytes( roomLabels, payload.byteLength );
+			// The backend built the frame. A fan-out shares one frame between the sessions of a room.
+			send: ( frame, callback ) => {
+				if ( frame.syncReplyBytes !== undefined ) {
+					recordSyncReplyBytes( roomLabels, frame.syncReplyBytes );
 				}
-				this.sendPhysicalMessage( message, callback );
+				this.sendPhysical( () => frame.data, callback );
 			},
+			pause: this.pausePhysical,
+			resume: this.resumePhysical,
 			onClose: () => {
 				const closeReason = this.expectedRoomCloses.get( roomConnection ) ?? 'server_room_close';
 				this.expectedRoomCloses.delete( roomConnection );

@@ -244,6 +244,33 @@ async function postSyncReplyBytesMetric(): Promise< { count: number; sum: number
 }
 
 describe( 'MultiplexSession', () => {
+	it( 'builds the frame of a room broadcast one time and shares it between sessions', () => {
+		const second = tokenPayload( { user_id: 43, wp_client_id: 'client-2' } );
+		const first = createSession();
+		const other = createSession( second );
+		first.session.start();
+		other.session.start();
+		subscribeBootstrapRoom( first.physical );
+		subscribeBootstrapRoom( other.physical, second );
+		first.physical.sent.splice( 0 );
+		other.physical.sent.splice( 0 );
+
+		// y-websocket-server passes the same payload object to each connection of the room.
+		const payload = new Uint8Array( [ 1, 2, 3 ] );
+		const document = docs.get( 'site-7/post-1' );
+		assert.ok( document );
+		for ( const roomSocket of document.conns.keys() ) {
+			( roomSocket as RoomWebSocket ).send( payload );
+		}
+
+		assert.strictEqual( first.physical.sent.length, 1 );
+		assert.strictEqual( first.physical.sent[ 0 ], other.physical.sent[ 0 ] );
+		const [ broadcast ] = decoded( other.physical );
+		assertDataMessage( broadcast );
+		assert.strictEqual( broadcast.room, 'site-7/post-1' );
+		assert.deepStrictEqual( Array.from( broadcast.payload ), [ 1, 2, 3 ] );
+	} );
+
 	it( 'closes an empty physical socket on the first heartbeat tick', async t => {
 		t.mock.timers.enable( { apis: [ 'setInterval' ] } );
 		const { physical, session } = createSession();

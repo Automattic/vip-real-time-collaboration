@@ -46,7 +46,9 @@ function shutDown( signal: NodeJS.Signals ): void {
 	shuttingDown = true;
 	// eslint-disable-next-line no-console
 	console.log( `${ signal } received. Closing ${ wss.clients.size } connections.` );
-	void closeRtcServer( { server, wss }, SHUTDOWN_TIMEOUT ).then( () => process.exit( 0 ) );
+	void closeRtcServer( { server, wss }, SHUTDOWN_TIMEOUT, roomBackend ).then( () =>
+		process.exit( 0 )
+	);
 }
 process.on( 'SIGTERM', shutDown );
 process.on( 'SIGINT', shutDown );

@@ -8,7 +8,12 @@ import { setPersistence } from '@y/websocket-server/utils';
 import { parentPort } from 'node:worker_threads';
 
 import { NoopPersistenceProvider } from './noop-persistence-provider';
-import { localRoomBackend, type RoomConnection, type RoomWorkResult } from './room-backend';
+import {
+	localRoomBackend,
+	type RoomConnection,
+	type RoomFrame,
+	type RoomWorkResult,
+} from './room-backend';
 
 /** `id` names one room connection. The main thread chooses it in the `open` request. */
 export type RoomWorkerRequest =
@@ -17,10 +22,12 @@ export type RoomWorkerRequest =
 	| { op: 'close'; id: number };
 
 export interface RoomWorkerReply {
+	/** Set on the first message, which the worker sends when it has loaded. */
+	ready?: true;
 	/** Set on the reply to a request. The worker sends one such reply per request, in request order. */
 	done?: RoomWorkResult;
-	/** Payloads for clients, in send order. */
-	sends: Array< [ id: number, payload: Uint8Array ] >;
+	/** Frames for clients, in send order. */
+	sends: Array< [ id: number, frame: RoomFrame ] >;
 	/** Connections that the room closed without a `close` request. */
 	closed: number[];
 }
@@ -38,7 +45,7 @@ let closed: number[] = [];
 let handlingRequest = false;
 let flushScheduled = false;
 
-// A fan-out sends the same Uint8Array to each connection of a room. One
+// A fan-out sends the same frame object to each connection of a room. One
 // `postMessage` call copies an object that appears many times only once, so
 // each reply carries all output of its request.
 function flush( done?: RoomWorkResult ): void {
@@ -65,8 +72,8 @@ function scheduleFlush(): void {
 
 function open( id: number, room: string, onDone: ( result: RoomWorkResult ) => void ): void {
 	const connection = localRoomBackend.createConnection( room, {
-		send: ( payload, callback ) => {
-			sends.push( [ id, payload ] );
+		send: ( frame, callback ) => {
+			sends.push( [ id, frame ] );
 			scheduleFlush();
 			// The main thread closes the connection when a send to the client fails.
 			callback?.();
@@ -77,6 +84,9 @@ function open( id: number, room: string, onDone: ( result: RoomWorkResult ) => v
 				scheduleFlush();
 			}
 		},
+		// The main thread limits the requests it sends to this worker.
+		pause: () => undefined,
+		resume: () => undefined,
 	} );
 	connections.set( id, connection );
 	connection.open( onDone );
@@ -110,3 +120,6 @@ port.on( 'message', ( request: RoomWorkerRequest ) => {
 	}
 	flush( done );
 } );
+
+const ready: RoomWorkerReply = { ready: true, sends: [], closed: [] };
+port.postMessage( ready );
