@@ -3,7 +3,12 @@ import http from 'node:http';
 import { WebSocketServer } from 'ws';
 
 import { isRequestAuthenticated, validateLegacyRoomPath } from './auth';
-import { CONNECTION_TIMEOUT_CLOSE, JWT_SECRET, WEBSOCKET_CLOSE_CODES } from './config';
+import {
+	CONNECTION_TIMEOUT_CLOSE,
+	JWT_SECRET,
+	MAX_CONNECTION_TIMEOUT_JITTER,
+	WEBSOCKET_CLOSE_CODES,
+} from './config';
 import { shouldAllowCollaborator, shouldAllowConnection } from './connection-limits';
 import { monitorServerErrors } from './error-logging';
 import {
@@ -130,9 +135,13 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 			}
 
 			recordConnectionOpen( wss, { wpClientId } );
-			const timeout = setTimeout( () => {
-				ws.close( CONNECTION_TIMEOUT_CLOSE.code, CONNECTION_TIMEOUT_CLOSE.reason );
-			}, options.connectionTimeout );
+			// Close each connection a random amount early, so clients do not all reconnect at once.
+			const timeout = setTimeout(
+				() => {
+					ws.close( CONNECTION_TIMEOUT_CLOSE.code, CONNECTION_TIMEOUT_CLOSE.reason );
+				},
+				options.connectionTimeout * ( 1 - Math.random() * MAX_CONNECTION_TIMEOUT_JITTER )
+			);
 			ws.on( 'close', code => {
 				clearTimeout( timeout );
 				recordConnectionClose( wss, { code, connectionStartTime, wpClientId } );

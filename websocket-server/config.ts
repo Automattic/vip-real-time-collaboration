@@ -1,4 +1,5 @@
 export const DEFAULT_CONNECTION_TIMEOUT = 4 * 60 * 60 * 1000; // 4 hours in ms
+export const MAX_CONNECTION_TIMEOUT_JITTER = 0.25;
 export const DEFAULT_PORT = 1234;
 export const DEFAULT_HOST = 'localhost';
 export const DEFAULT_MAX_CONNECTIONS = 1500;
