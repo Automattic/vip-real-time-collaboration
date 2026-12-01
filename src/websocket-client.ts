@@ -137,7 +137,7 @@ const MAX_RECONNECT_JITTER = 0.5;
 function getBackoffDelayInMs( attempts: number, reconnectJitter: number ): number {
 	const cappedDelayInMs = Math.min( 1000 * 2 ** attempts, WEBSOCKET_PROVIDER_MAX_BACKOFF_IN_MS );
 	// Apply the jitter after the cap, so that clients at the cap also spread out.
-	return cappedDelayInMs * ( 1 + reconnectJitter );
+	return Math.round( cappedDelayInMs * ( 1 + reconnectJitter ) );
 }
 
 interface ConnectOptions {
