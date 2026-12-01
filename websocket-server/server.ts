@@ -1,8 +1,8 @@
-import { setPersistence, setupWSConnection } from '@y/websocket-server/utils';
+import { setPersistence } from '@y/websocket-server/utils';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
 
-import { isRequestAuthenticated, validateLegacyRoomPath } from './auth';
+import { isRequestAuthenticated } from './auth';
 import {
 	CONNECTION_TIMEOUT_CLOSE,
 	JWT_SECRET,
@@ -74,12 +74,11 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 
 	server.on( 'upgrade', ( request: IncomingMessage, socket: Duplex, head: Buffer ): void => {
 		const protocols = requestedProtocols( request );
-		if ( protocols.length > 0 && ! protocols.includes( MULTIPLEX_SUBPROTOCOL ) ) {
+		if ( ! protocols.includes( MULTIPLEX_SUBPROTOCOL ) ) {
 			recordConnectionFailure( 'unsupported_subprotocol' );
 			rejectHttpUpgrade( socket, '400 Bad Request' );
 			return;
 		}
-		const isMultiplex = protocols.includes( MULTIPLEX_SUBPROTOCOL );
 
 		const authResult = isRequestAuthenticated( request, JWT_SECRET );
 		if ( authResult.authenticated === false ) {
@@ -89,16 +88,9 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 		}
 
 		const initialGrant = authResult.grant;
-		const pathname = getRequestPathname( request );
-		if ( isMultiplex ) {
-			if ( pathname !== '/_ws/vip-rtc' ) {
-				recordConnectionFailure( 'invalid_multiplex_path' );
-				rejectHttpUpgrade( socket, '400 Bad Request' );
-				return;
-			}
-		} else if ( ! validateLegacyRoomPath( request, initialGrant ) ) {
-			recordConnectionFailure( 'invalid_token_payload' );
-			rejectHttpUpgrade( socket, '401 Unauthorized' );
+		if ( getRequestPathname( request ) !== '/_ws/vip-rtc' ) {
+			recordConnectionFailure( 'invalid_multiplex_path' );
+			rejectHttpUpgrade( socket, '400 Bad Request' );
 			return;
 		}
 
@@ -128,11 +120,7 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 				recordMessage( data, isBinary );
 			} );
 
-			if ( ws.protocol === MULTIPLEX_SUBPROTOCOL ) {
-				new MultiplexSession( ws, request, initialGrant, JWT_SECRET ).start();
-			} else {
-				setupWSConnection( ws, request, { docName: initialGrant.room_name } );
-			}
+			new MultiplexSession( ws, request, initialGrant, JWT_SECRET ).start();
 
 			recordConnectionOpen( wss, { wpClientId } );
 			// Close each connection a random amount early, so clients do not all reconnect at once.

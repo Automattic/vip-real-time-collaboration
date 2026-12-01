@@ -45,11 +45,9 @@ afterEach( () => {
 
 async function createProvider(
 	waitBeforeRetry: ( delayInMs: number ) => Promise< void > = async () => {},
-	PhysicalWebSocket: typeof WebSocket = FakePhysicalWebSocket as unknown as typeof WebSocket,
-	multiplexingEnabled = true
+	PhysicalWebSocket: typeof WebSocket = FakePhysicalWebSocket as unknown as typeof WebSocket
 ): Promise< ProviderContext > {
 	const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-		multiplexingEnabled,
 		PhysicalWebSocket,
 		fetchToken: () => {
 			authFetchCount += 1;
@@ -126,19 +124,13 @@ function acknowledgeInitialRoom( physical: FakePhysicalWebSocket ): void {
 }
 
 // The server's SyncStep2 reply makes y-websocket report `synced`.
-function emitServerSyncStep2(
-	socket: FakePhysicalWebSocket,
-	doc: Yjs.Doc,
-	multiplexingEnabled: boolean
-): void {
+function emitServerSyncStep2( socket: FakePhysicalWebSocket, doc: Yjs.Doc ): void {
 	const encoder = encoding.createEncoder();
 	encoding.writeVarUint( encoder, 0 ); // y-websocket sync message.
 	writeSyncStep2( encoder, doc );
 	const payload = encoding.toUint8Array( encoder );
 	socket.emitMessage(
-		multiplexingEnabled
-			? encodeMessage( { type: 'data', room: 'site-1/postType/page-123', payload } )
-			: payload
+		encodeMessage( { type: 'data', room: 'site-1/postType/page-123', payload } )
 	);
 }
 
@@ -155,7 +147,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => {
 				fetchCount += 1;
@@ -199,7 +190,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 	it( 'surfaces repeated token-fetch failures as disconnected after background retries fail', async () => {
 		const finishBackoffs: Array< () => void > = [];
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => Promise.reject( new Error( 'offline' ) ),
 			waitBeforeRetry: () =>
@@ -251,7 +241,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 				data: errorData,
 			} );
 			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-				multiplexingEnabled: true,
 				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 				fetchToken: () => Promise.reject( authorizationError ),
 				waitBeforeRetry: () =>
@@ -281,7 +270,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 				data: { status: statusCode },
 			} );
 			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-				multiplexingEnabled: true,
 				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 				fetchToken: () => {
 					fetchCount += 1;
@@ -328,7 +316,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			data: { status: 403 },
 		} );
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => {
 				fetchCount += 1;
@@ -377,7 +364,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => {
 				fetchCount += 1;
@@ -411,7 +397,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		acknowledgeInitialRoom( physical );
 		assert.deepStrictEqual( context.statuses.slice( statusCount ), [] );
 
-		emitServerSyncStep2( physical, context.doc, true );
+		emitServerSyncStep2( physical, context.doc );
 		assert.deepStrictEqual( context.statuses.slice( statusCount ), [ { status: 'connected' } ] );
 		destroyProvider( context );
 	} );
@@ -423,7 +409,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		} );
 		let fetchCount = 0;
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => {
 				fetchCount += 1;
@@ -452,7 +437,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 
 	it( 'subscribes every provider over one physical socket regardless of bootstrap grant', async () => {
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => {
 				authFetchCount += 1;
@@ -481,32 +465,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		] );
 	} );
 
-	it( 'creates native room-specific sockets when multiplexing is disabled', async () => {
-		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: false,
-			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
-			fetchToken: () => {
-				authFetchCount += 1;
-				return Promise.resolve( `grant-${ authFetchCount }` );
-			},
-		} );
-		await createProviderFromCreator( providerCreator, '123' );
-		await createProviderFromCreator( providerCreator, '456' );
-
-		assert.strictEqual( FakePhysicalWebSocket.instances.length, 2 );
-		assert.deepStrictEqual(
-			FakePhysicalWebSocket.instances.map( socket => socket.url ),
-			[
-				'wss://example.test/_ws/site-1/postType/page-123?auth=grant-1',
-				'wss://example.test/_ws/site-1/postType/page-456?auth=grant-2',
-			]
-		);
-		assert.deepStrictEqual(
-			FakePhysicalWebSocket.instances.map( socket => socket.protocols ),
-			[ [], [] ]
-		);
-	} );
-
 	it( 'gates real y-websocket open and initial sync send on subscribed', async () => {
 		const context = await createProvider();
 		const physical = FakePhysicalWebSocket.instances[ 0 ];
@@ -531,37 +489,32 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		destroyProvider( context );
 	} );
 
-	for ( const multiplexingEnabled of [ true, false ] ) {
-		const transport = multiplexingEnabled ? 'multiplex' : 'legacy';
-		it( `keeps the collaborator-limit error on ${ transport } retry until the server syncs`, async () => {
-			const context = await createProvider( undefined, undefined, multiplexingEnabled );
-			const rejected = FakePhysicalWebSocket.instances[ 0 ];
-			assert.ok( rejected );
-			rejected.emitOpen();
-			rejected.emitClose( 4003 );
-			const limitStatus = lastStatus( context.statuses );
-			assert.strictEqual( limitStatus.status, 'disconnected' );
-			assert.strictEqual( limitStatus.error?.code, 'collaborator-limit-exceeded' );
-			const statusesBeforeRetry = context.statuses.length;
-			await Promise.resolve();
-			await Promise.resolve();
+	it( 'keeps the collaborator-limit error on retry until the server syncs', async () => {
+		const context = await createProvider();
+		const rejected = FakePhysicalWebSocket.instances[ 0 ];
+		assert.ok( rejected );
+		rejected.emitOpen();
+		rejected.emitClose( 4003 );
+		const limitStatus = lastStatus( context.statuses );
+		assert.strictEqual( limitStatus.status, 'disconnected' );
+		assert.strictEqual( limitStatus.error?.code, 'collaborator-limit-exceeded' );
+		const statusesBeforeRetry = context.statuses.length;
+		await Promise.resolve();
+		await Promise.resolve();
 
-			// A raw open (and room acknowledgment) must not clear the error.
-			const retry = FakePhysicalWebSocket.instances[ 1 ];
-			assert.ok( retry );
-			retry.emitOpen();
-			if ( multiplexingEnabled ) {
-				acknowledgeInitialRoom( retry );
-			}
-			assert.deepStrictEqual( context.statuses.slice( statusesBeforeRetry ), [] );
+		// A raw open (and room acknowledgment) must not clear the error.
+		const retry = FakePhysicalWebSocket.instances[ 1 ];
+		assert.ok( retry );
+		retry.emitOpen();
+		acknowledgeInitialRoom( retry );
+		assert.deepStrictEqual( context.statuses.slice( statusesBeforeRetry ), [] );
 
-			// Only a real sync clears the error, with exactly one event.
-			emitServerSyncStep2( retry, context.doc, multiplexingEnabled );
-			assert.deepStrictEqual( context.statuses.slice( statusesBeforeRetry ), [
-				{ status: 'connected' },
-			] );
-		} );
-	}
+		// Only a real sync clears the error, with exactly one event.
+		emitServerSyncStep2( retry, context.doc );
+		assert.deepStrictEqual( context.statuses.slice( statusesBeforeRetry ), [
+			{ status: 'connected' },
+		] );
+	} );
 
 	it( 'keeps a non-limit error and its retry metadata while the retry connects', async () => {
 		const context = await createProvider();

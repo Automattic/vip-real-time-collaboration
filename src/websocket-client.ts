@@ -10,10 +10,8 @@ import { createSharedWebSocketAdapter } from '@/shared-websocket';
 import {
 	isDevelopment,
 	BLOG_ID,
-	MULTIPLEXING_ENABLED,
 	ROOM_PRESENCE_HEARTBEAT_KEY,
 	WEBSOCKET_PROVIDER_MAX_BACKOFF_IN_MS,
-	WEBSOCKET_URL,
 } from '@/utilities/config';
 import { generateUUID } from '@/utilities/crypto';
 import { WebSocketError, getErrorMessage, getTokenFetchErrorCode } from '@/utilities/error';
@@ -45,7 +43,6 @@ export interface WebSocketConnectionConfig {
 }
 
 interface WebSocketConnectionDependencies {
-	multiplexingEnabled?: boolean;
 	PhysicalWebSocket?: typeof WebSocket;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
 	waitBeforeRetry?: ( delayInMs: number ) => Promise< void >;
@@ -82,25 +79,6 @@ async function fetchAuthToken( syncObjectType: string, syncObjectId: string ): P
 	}
 
 	return data.token;
-}
-
-/**
- * Log a link to inspect the Yjs provider using Yjs inspector.
- */
-function logInspectUrl( provider: WebsocketProvider ): void {
-	const connectionConfig = {
-		createNewDoc: false,
-		room: `${ provider.roomname }?auth=${ provider.params?.auth }`,
-		provider: 'y-websocket',
-		url: WEBSOCKET_URL,
-	};
-
-	// The inspect URL always targets a local Yjs inspector.
-	const inspectUrl = `http://localhost:5173/#/connection=${ encodeURIComponent(
-		JSON.stringify( connectionConfig )
-	) }`;
-
-	logger.info( `Yjs inspector for ${ provider.roomname }: ${ inspectUrl }` );
 }
 
 /**
@@ -222,8 +200,6 @@ function createConnect( {
 			// reconnect before the new auth token is fetched (they are short-lived).
 			// When provider.connect() runs it updates provider#shouldConnect to true.
 			provider.shouldConnect = false;
-
-			logInspectUrl( provider );
 		} catch ( error: unknown ) {
 			onFatalConnectError( error );
 			throw error;
@@ -384,7 +360,6 @@ export function createWebSocketConnection(
 	serverUrl: string,
 	dependencies: WebSocketConnectionDependencies = {}
 ): ProviderCreator {
-	const multiplexingEnabled = dependencies.multiplexingEnabled ?? MULTIPLEXING_ENABLED;
 	const fetchToken = dependencies.fetchToken ?? fetchAuthToken;
 	const waitBeforeRetry =
 		dependencies.waitBeforeRetry ??
@@ -397,18 +372,9 @@ export function createWebSocketConnection(
 		 * before the auth token is fetched.
 		 */
 		connect: false,
+		// Every room on this page shares one physical WebSocket.
+		WebSocketPolyfill: createSharedWebSocketAdapter( serverUrl, dependencies.PhysicalWebSocket ),
 	};
-
-	if ( multiplexingEnabled ) {
-		providerOptions.WebSocketPolyfill = createSharedWebSocketAdapter(
-			serverUrl,
-			dependencies.PhysicalWebSocket
-		);
-	} else if ( dependencies.PhysicalWebSocket ) {
-		// Tests inject a socket here. Production leaves it unset so y-websocket
-		// uses the native WebSocket for the legacy per-room transport.
-		providerOptions.WebSocketPolyfill = dependencies.PhysicalWebSocket;
-	}
 
 	const config: WebSocketConnectionConfig = {
 		serverUrl,

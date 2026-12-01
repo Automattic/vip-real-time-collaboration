@@ -95,11 +95,9 @@ async function waitForMetric( name: string, expected: number ): Promise< void > 
 async function connect(
 	baseUrl: string,
 	path: string,
-	protocols?: string | string[]
+	protocols: string | string[]
 ): Promise< WebSocket > {
-	const client = protocols
-		? new WebSocket( `${ baseUrl }${ path }`, protocols )
-		: new WebSocket( `${ baseUrl }${ path }` );
+	const client = new WebSocket( `${ baseUrl }${ path }`, protocols );
 	clients.add( client );
 	await once( client, 'open' );
 	return client;
@@ -213,14 +211,23 @@ describe( 'WebSocket transport routing', () => {
 		}
 	);
 
-	it( 'routes an upgrade with no subprotocol through the legacy one-room path', async () => {
-		const baseUrl = await startServer();
-		const room = 'site-7/post-legacy';
-		const client = await connect( baseUrl, `/_ws/${ room }?auth=${ grant( room ) }` );
+	for ( const path of [ '/_ws/vip-rtc', '/_ws/site-7/post-no-subprotocol' ] ) {
+		it( `rejects an upgrade to ${ path } that offers no subprotocol`, async () => {
+			const baseUrl = await startServer();
+			const room = 'site-7/post-no-subprotocol';
+			const client = new WebSocket( `${ baseUrl }${ path }?auth=${ grant( room ) }` );
+			clients.add( client );
 
-		assert.strictEqual( client.protocol, '' );
-		assert.strictEqual( docs.get( room )?.conns.size, 1 );
-	} );
+			const result = await upgradeResult( client );
+
+			assert.strictEqual( result.type, 'error' );
+			assert.match(
+				result.type === 'error' ? result.error.message : '',
+				/Unexpected server response: 400/
+			);
+			assert.strictEqual( docs.has( room ), false );
+		} );
+	}
 
 	it( 'routes /_ws/vip-rtc through multiplex and selects V1', async () => {
 		const activeRoomsBefore = await metricValue( 'wpvip_rtc_active_room_connections' );
@@ -283,7 +290,7 @@ describe( 'WebSocket transport routing', () => {
 		} );
 	}
 
-	it( 'rejects unsupported-only subprotocols without falling back to legacy', async () => {
+	it( 'rejects an upgrade that offers only unsupported subprotocols', async () => {
 		const baseUrl = await startServer();
 		const room = 'site-7/post-unsupported';
 		const client = new WebSocket( `${ baseUrl }/${ room }?auth=${ grant( room ) }`, [
@@ -357,42 +364,6 @@ describe( 'WebSocket transport routing', () => {
 		}
 	);
 
-	it( 'retains exact legacy URL-to-room matching', async () => {
-		const baseUrl = await startServer();
-		const client = new WebSocket(
-			`${ baseUrl }/site-7/post-requested?auth=${ grant( 'site-7/post-granted' ) }`
-		);
-		clients.add( client );
-
-		const result = await upgradeResult( client );
-
-		assert.strictEqual( result.type, 'error' );
-		assert.match(
-			result.type === 'error' ? result.error.message : '',
-			/Unexpected server response: 401/
-		);
-		assert.strictEqual( docs.has( 'site-7/post-requested' ), false );
-		assert.strictEqual( docs.has( 'site-7/post-granted' ), false );
-	} );
-
-	for ( const path of [ '/', '/_ws' ] ) {
-		it( `rejects bare legacy path ${ path } because a room is required`, async () => {
-			const baseUrl = await startServer();
-			const room = 'site-7/post-missing-path';
-			const client = new WebSocket( `${ baseUrl }${ path }?auth=${ grant( room ) }` );
-			clients.add( client );
-
-			const result = await upgradeResult( client );
-
-			assert.strictEqual( result.type, 'error' );
-			assert.match(
-				result.type === 'error' ? result.error.message : '',
-				/Unexpected server response: 401/
-			);
-			assert.strictEqual( docs.has( room ), false );
-		} );
-	}
-
 	it( 'rejects an empty initial multiplex room before creating a Y.Doc', async () => {
 		const baseUrl = await startServer();
 		const client = new WebSocket( `${ baseUrl }/?auth=${ invalidGrant( '' ) }`, [
@@ -408,26 +379,6 @@ describe( 'WebSocket transport routing', () => {
 			/Unexpected server response: 401/
 		);
 		assert.strictEqual( docs.has( '' ), false );
-	} );
-
-	it( 'uses the identical verified room_name Y.Doc key for legacy and multiplex', async () => {
-		const baseUrl = await startServer();
-		const room = 'site-7/post-shared';
-		await connect( baseUrl, `/_ws/${ room }?auth=${ grant( room ) }` );
-		const multiplex = await connect(
-			baseUrl,
-			`/_ws/vip-rtc?auth=${ grant( room ) }`,
-			MULTIPLEX_SUBPROTOCOL
-		);
-		const subscribed = waitForMultiplexMessage(
-			multiplex,
-			message => message.type === 'subscribed' && message.room === room
-		);
-		multiplex.send( encodeMessage( { type: 'subscribe', room, grant: grant( room ) } ) );
-		await subscribed;
-
-		assert.deepStrictEqual( Array.from( docs.keys() ), [ room ] );
-		assert.strictEqual( docs.get( room )?.conns.size, 2 );
 	} );
 
 	it(
@@ -506,39 +457,34 @@ describe( 'WebSocket transport routing', () => {
 		assert.strictEqual( client.readyState, WebSocket.OPEN );
 	} );
 
-	for ( const protocol of [ undefined, MULTIPLEX_SUBPROTOCOL ] ) {
-		it( `keeps physical timeout and metrics common to the ${
-			protocol ? 'multiplex' : 'legacy'
-		} transport`, async () => {
-			const activeConnectionsBefore = await metricValue( 'wpvip_rtc_active_connections' );
-			const activeRoomsBefore = await metricValue( 'wpvip_rtc_active_room_connections' );
-			const messagesBefore = await metricValue( 'wpvip_rtc_messages_total' );
-			const baseUrl = await startServer( 100 );
-			const room = `site-7/post-common-${ protocol ? 'multiplex' : 'legacy' }`;
-			const path = protocol ? '/_ws/vip-rtc' : `/${ room }`;
-			const client = await connect( baseUrl, `${ path }?auth=${ grant( room ) }`, protocol );
-			const closePromise = once( client, 'close' );
+	it( 'closes the physical connection at the timeout and records connection metrics', async () => {
+		const activeConnectionsBefore = await metricValue( 'wpvip_rtc_active_connections' );
+		const activeRoomsBefore = await metricValue( 'wpvip_rtc_active_room_connections' );
+		const messagesBefore = await metricValue( 'wpvip_rtc_messages_total' );
+		const baseUrl = await startServer( 100 );
+		const room = 'site-7/post-timeout';
+		const client = await connect(
+			baseUrl,
+			`/_ws/vip-rtc?auth=${ grant( room ) }`,
+			MULTIPLEX_SUBPROTOCOL
+		);
+		const closePromise = once( client, 'close' );
 
-			assert.strictEqual(
-				await metricValue( 'wpvip_rtc_active_connections' ),
-				activeConnectionsBefore + 1
-			);
-			if ( protocol ) {
-				assert.strictEqual( runningServer?.wss.clients.size, 1 );
-				assert.strictEqual( docs.has( room ), false );
-				assert.strictEqual(
-					await metricValue( 'wpvip_rtc_active_room_connections' ),
-					activeRoomsBefore
-				);
-			}
-			client.send(
-				protocol ? encodeMessage( { type: 'unsubscribe', room } ) : Buffer.from( [ 99 ] )
-			);
-			await waitForMetric( 'wpvip_rtc_messages_total', messagesBefore + 1 );
+		assert.strictEqual(
+			await metricValue( 'wpvip_rtc_active_connections' ),
+			activeConnectionsBefore + 1
+		);
+		assert.strictEqual( runningServer?.wss.clients.size, 1 );
+		assert.strictEqual( docs.has( room ), false );
+		assert.strictEqual(
+			await metricValue( 'wpvip_rtc_active_room_connections' ),
+			activeRoomsBefore
+		);
+		client.send( encodeMessage( { type: 'unsubscribe', room } ) );
+		await waitForMetric( 'wpvip_rtc_messages_total', messagesBefore + 1 );
 
-			const [ closeCode ] = ( await closePromise ) as [ number, Buffer ];
-			assert.strictEqual( closeCode, 4001 );
-			await waitForMetric( 'wpvip_rtc_active_connections', activeConnectionsBefore );
-		} );
-	}
+		const [ closeCode ] = ( await closePromise ) as [ number, Buffer ];
+		assert.strictEqual( closeCode, 4001 );
+		await waitForMetric( 'wpvip_rtc_active_connections', activeConnectionsBefore );
+	} );
 } );
