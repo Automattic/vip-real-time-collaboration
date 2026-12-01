@@ -5,6 +5,7 @@ export const DEFAULT_HOST = 'localhost';
 export const DEFAULT_MAX_CONNECTIONS = 1500;
 export const DEFAULT_BUFFER_CONNECTIONS = 50;
 export const DEFAULT_MAX_COLLABORATORS = 300;
+export const DEFAULT_ROOM_WORKERS = 4;
 
 function parseIntFromEnv( envValue: string | undefined, defaultValue: number ): number {
 	const parsed = parseInt( envValue || '', 10 );
@@ -24,6 +25,15 @@ export const MAX_COLLABORATORS = parseIntFromEnv(
 	process.env.VIP_RTC_WS_MAX_COLLABORATORS,
 	DEFAULT_MAX_COLLABORATORS
 );
+// Number of worker threads that hold rooms. With 0, the main thread holds all rooms.
+export const ROOM_WORKERS = parseIntFromEnv(
+	process.env.VIP_RTC_WS_ROOM_WORKERS,
+	DEFAULT_ROOM_WORKERS
+);
+
+// A room worker is stalled when it has pending requests and has sent no reply for this long.
+export const ROOM_WORKER_STALL_TIMEOUT =
+	parseIntFromEnv( process.env.VIP_RTC_WS_ROOM_WORKER_STALL_SECONDS, 30 ) * 1000;
 
 export const CONNECTION_TIMEOUT_CLOSE = {
 	code: 4001,

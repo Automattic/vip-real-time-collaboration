@@ -1,7 +1,14 @@
-import { DEFAULT_CONNECTION_TIMEOUT, DEFAULT_HOST, DEFAULT_PORT, JWT_SECRET } from './config';
+import {
+	DEFAULT_CONNECTION_TIMEOUT,
+	DEFAULT_HOST,
+	DEFAULT_PORT,
+	JWT_SECRET,
+	ROOM_WORKERS,
+} from './config';
 import { logServerError } from './error-logging';
 import { createMetricsServer, startMetricsMaintenanceLoop } from './metrics';
 import { createRtcServer } from './server';
+import { createWorkerRoomBackend } from './worker-room-backend';
 
 // Observe fatal errors without keeping a process with an uncaught exception alive.
 // With Node's default rejection policy, this also observes unhandled rejections.
@@ -19,11 +26,14 @@ const host = process.env.HOST || DEFAULT_HOST;
 const port = parseInt( process.env.PORT || '', 10 ) || DEFAULT_PORT;
 const connectionTimeout =
 	parseInt( process.env.CONNECTION_TIMEOUT || '', 10 ) || DEFAULT_CONNECTION_TIMEOUT;
-const { server, wss } = createRtcServer( { connectionTimeout } );
+const roomBackend = ROOM_WORKERS > 0 ? createWorkerRoomBackend( ROOM_WORKERS ) : undefined;
+const { server, wss } = createRtcServer( { connectionTimeout, roomBackend } );
 
 server.listen( port, host, (): void => {
 	// eslint-disable-next-line no-console
-	console.log( `WebSocket server running at ws://${ host }:${ port }` );
+	console.log(
+		`WebSocket server running at ws://${ host }:${ port } with ${ ROOM_WORKERS } room workers`
+	);
 } );
 
 if ( process.env.METRICS_PORT ) {

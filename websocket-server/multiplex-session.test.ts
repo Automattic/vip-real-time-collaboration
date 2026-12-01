@@ -12,7 +12,6 @@ import { decodeMessage, encodeMessage, type ProtocolMessage } from './protocol';
 import { RoomWebSocket } from './room-websocket';
 
 import type { SyncTokenPayload } from './auth';
-import type { IncomingMessage } from 'node:http';
 import type { Data } from 'ws';
 
 const JWT_SECRET = 'multiplex-test-secret';
@@ -127,10 +126,8 @@ function createSession( initialPayload: SyncTokenPayload = tokenPayload() ): {
 	setPersistence( new NoopPersistenceProvider() );
 	const physical = new RecordingPhysicalSocket();
 	physicalSockets.add( physical );
-	const request = { url: `/${ initialPayload.room_name }` } as IncomingMessage;
 	const session = new MultiplexSession(
 		physical as unknown as WebSocket,
-		request,
 		initialPayload,
 		JWT_SECRET
 	);

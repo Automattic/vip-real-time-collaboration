@@ -1,4 +1,3 @@
-import { docs, setupWSConnection } from '@y/websocket-server/utils';
 import { TokenExpiredError } from 'jsonwebtoken';
 import { WebSocket, type RawData } from 'ws';
 
@@ -23,9 +22,13 @@ import {
 } from './metrics';
 import { startPhysicalHeartbeat } from './physical-heartbeat';
 import { decodeMessage, encodeMessage, type ProtocolMessage } from './protocol';
-import { RoomWebSocket } from './room-websocket';
-
-import type { IncomingMessage } from 'node:http';
+import {
+	localRoomBackend,
+	type RoomBackend,
+	type RoomConnection,
+	type RoomWorkCallback,
+	type RoomWorkResult,
+} from './room-backend';
 
 const ROOM_REJECTED_CLOSE_CODE = 4004;
 const ROOM_INTERRUPTED_CLOSE_CODE = 4005;
@@ -77,18 +80,18 @@ function logSlowMessage( details: Record< string, number | string > ): void {
 
 /** Owns the authorized logical-room adapters carried by one physical socket. */
 export class MultiplexSession {
-	private readonly rooms = new Map< string, RoomWebSocket >();
+	private readonly rooms = new Map< string, RoomConnection >();
 	private readonly closedRooms = new Set< string >();
-	private readonly expectedRoomCloses = new Map< RoomWebSocket, RoomConnectionCloseReason >();
+	private readonly expectedRoomCloses = new Map< RoomConnection, RoomConnectionCloseReason >();
 	private authorizationBypassAttempts = 0;
 	private peakRoomCount = 0;
 	private started = false;
 
 	public constructor(
 		private readonly physical: WebSocket,
-		private readonly request: IncomingMessage,
 		private readonly initialGrant: SyncTokenPayload,
-		private readonly jwtSecret: string
+		private readonly jwtSecret: string,
+		private readonly backend: RoomBackend = localRoomBackend
 	) {}
 
 	public start(): void {
@@ -127,62 +130,74 @@ export class MultiplexSession {
 			return;
 		}
 
-		// Dispatch runs the Yjs handler and the fan-out to the room synchronously,
-		// so timing this one call covers all work for the message.
+		// A local backend runs the Yjs handler and the fan-out to the room before
+		// dispatch returns, so the dispatch time covers all work for the message.
+		// A worker backend reports the room work later, and that time is added.
 		const wasSubscribed = this.rooms.has( message.room );
-		const connectionsBefore = docs.get( message.room )?.conns.size ?? 0;
+		let roomWork: RoomWorkResult | undefined;
+		let onRoomWorkDone: RoomWorkCallback = result => {
+			roomWork = result;
+		};
 		const startTime = performance.now();
-		this.dispatchMessage( message );
-		const durationSeconds = ( performance.now() - startTime ) / 1000;
+		const startedRoomWork = this.dispatchMessage( message, result => onRoomWorkDone( result ) );
+		const dispatchSeconds = ( performance.now() - startTime ) / 1000;
 
 		// Only label rooms that this session subscribed to. A room without a grant
 		// is not a real room of that kind.
 		const isSubscribed = wasSubscribed || this.rooms.has( message.room );
 		const type = getMessageType( message );
-		recordMessageDuration(
-			type,
-			isSubscribed ? getRoomLabels( message.room ) : UNKNOWN_ROOM_LABELS,
-			durationSeconds
-		);
-
-		// The metric cannot name the room, so log slow messages with their room.
-		if ( durationSeconds >= SLOW_MESSAGE_SECONDS ) {
-			logSlowMessage( {
-				room: message.room,
+		const record = ( durationSeconds: number, roomConnections: number ): void => {
+			recordMessageDuration(
 				type,
-				bytes: bytes.byteLength,
-				duration_ms: Math.round( durationSeconds * 1000 ),
-				// A subscribe adds a connection and an unsubscribe removes one, so
-				// report the larger count from before and after the message.
-				room_connections: Math.max( connectionsBefore, docs.get( message.room )?.conns.size ?? 0 ),
-			} );
+				isSubscribed ? getRoomLabels( message.room ) : UNKNOWN_ROOM_LABELS,
+				durationSeconds
+			);
+
+			// The metric cannot name the room, so log slow messages with their room.
+			if ( durationSeconds >= SLOW_MESSAGE_SECONDS ) {
+				logSlowMessage( {
+					room: message.room,
+					type,
+					bytes: bytes.byteLength,
+					duration_ms: Math.round( durationSeconds * 1000 ),
+					room_connections: roomConnections,
+				} );
+			}
+		};
+
+		if ( roomWork ) {
+			record( dispatchSeconds, roomWork.roomConnections );
+		} else if ( startedRoomWork ) {
+			onRoomWorkDone = result =>
+				record( dispatchSeconds + result.durationSeconds, result.roomConnections );
+		} else {
+			record( dispatchSeconds, 0 );
 		}
 	};
 
-	private dispatchMessage( message: ProtocolMessage ): void {
+	/** Returns true when the message started work in a room, which reports to `onDone`. */
+	private dispatchMessage( message: ProtocolMessage, onDone: RoomWorkCallback ): boolean {
 		switch ( message.type ) {
 			case 'subscribe':
-				this.subscribe( message.room, message.grant );
-				return;
+				return this.subscribe( message.room, message.grant, onDone );
 			case 'data': {
-				const roomSocket = this.rooms.get( message.room );
-				if ( ! roomSocket ) {
+				const roomConnection = this.rooms.get( message.room );
+				if ( ! roomConnection ) {
 					if ( this.closedRooms.has( message.room ) ) {
-						return;
+						return false;
 					}
 					this.rejectAuthorizationBypass( message.room );
-					return;
+					return false;
 				}
-				roomSocket.emit( 'message', message.payload, true );
-				return;
+				roomConnection.receive( message.payload, onDone );
+				return true;
 			}
 			case 'unsubscribe':
-				this.unsubscribe( message.room );
-				return;
+				return this.unsubscribe( message.room, onDone );
 			case 'subscribed':
 			case 'room_closed':
 				this.closePhysical( 1002, 'Unexpected server multiplex message' );
-				return;
+				return false;
 			default: {
 				const exhaustive: never = message;
 				return exhaustive;
@@ -196,8 +211,8 @@ export class MultiplexSession {
 	};
 
 	private cleanupRooms(): void {
-		for ( const roomSocket of Array.from( this.rooms.values() ) ) {
-			this.closeRoom( roomSocket, 'physical_connection_close' );
+		for ( const roomConnection of Array.from( this.rooms.values() ) ) {
+			this.closeRoom( roomConnection, 'physical_connection_close' );
 		}
 	}
 
@@ -243,11 +258,10 @@ export class MultiplexSession {
 		return ! failed;
 	}
 
-	private subscribe( room: string, grant: string ): void {
-		const existingRoomSocket = this.rooms.get( room );
-		if ( existingRoomSocket ) {
+	private subscribe( room: string, grant: string, onDone: RoomWorkCallback ): boolean {
+		if ( this.rooms.has( room ) ) {
 			this.sendPhysicalMessage( { type: 'subscribed', room } );
-			return;
+			return false;
 		}
 		let payload: SyncTokenPayload;
 		let expired = false;
@@ -256,14 +270,14 @@ export class MultiplexSession {
 		} catch ( error ) {
 			if ( ! ( error instanceof TokenExpiredError ) ) {
 				this.rejectRoom( room );
-				return;
+				return false;
 			}
 			try {
 				payload = verifyTokenGrantIgnoringExpiration( grant, this.jwtSecret );
 				expired = true;
 			} catch {
 				this.rejectRoom( room );
-				return;
+				return false;
 			}
 		}
 
@@ -273,64 +287,75 @@ export class MultiplexSession {
 			effectiveClientId( payload ) === effectiveClientId( this.initialGrant );
 		if ( payload.room_name !== room || ! matchesPhysicalIdentity ) {
 			this.rejectAuthorizationBypass( room );
-			return;
+			return false;
 		}
 		if ( expired ) {
 			recordRoomConnectionClose( 'grant_expired' );
 			this.sendRoomClosed( room, ROOM_INTERRUPTED_CLOSE_CODE );
-			return;
+			return false;
 		}
 
-		this.addRoom( payload.room_name );
+		return this.addRoom( payload.room_name, onDone );
 	}
 
-	private addRoom( room: string ): void {
+	private addRoom( room: string, onDone: RoomWorkCallback ): boolean {
 		const roomLabels = getRoomLabels( room );
-		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
-			const message = { type: 'data' as const, room, payload };
-			// The server sends sync step 2 only in reply to a client's sync step 1.
-			if ( getMessageType( message ) === 'sync_step2' ) {
-				recordSyncReplyBytes( roomLabels, payload.byteLength );
-			}
-			this.sendPhysicalMessage( message, callback );
+		const roomConnection = this.backend.createConnection( room, {
+			send: ( payload, callback ) => {
+				const message = { type: 'data' as const, room, payload };
+				// The server sends sync step 2 only in reply to a client's sync step 1.
+				if ( getMessageType( message ) === 'sync_step2' ) {
+					recordSyncReplyBytes( roomLabels, payload.byteLength );
+				}
+				this.sendPhysicalMessage( message, callback );
+			},
+			onClose: () => {
+				const closeReason = this.expectedRoomCloses.get( roomConnection ) ?? 'server_room_close';
+				this.expectedRoomCloses.delete( roomConnection );
+				if ( this.rooms.get( room ) === roomConnection ) {
+					this.rooms.delete( room );
+					this.closedRooms.add( room );
+					recordRoomClose();
+					recordRoomConnectionClose( closeReason );
+					if (
+						closeReason === 'server_room_close' &&
+						this.physical.readyState === WebSocket.OPEN
+					) {
+						this.sendRoomClosed( room, ROOM_INTERRUPTED_CLOSE_CODE );
+					}
+				}
+			},
 		} );
-		this.rooms.set( room, roomSocket );
+		this.rooms.set( room, roomConnection );
 		this.peakRoomCount = Math.max( this.peakRoomCount, this.rooms.size );
 		this.closedRooms.delete( room );
-		roomSocket.once( 'close', () => {
-			const closeReason = this.expectedRoomCloses.get( roomSocket ) ?? 'server_room_close';
-			this.expectedRoomCloses.delete( roomSocket );
-			if ( this.rooms.get( room ) === roomSocket ) {
-				this.rooms.delete( room );
-				this.closedRooms.add( room );
-				recordRoomClose();
-				recordRoomConnectionClose( closeReason );
-				if ( closeReason === 'server_room_close' && this.physical.readyState === WebSocket.OPEN ) {
-					this.sendRoomClosed( room, ROOM_INTERRUPTED_CLOSE_CODE );
-				}
-			}
-		} );
 
 		recordRoomOpen();
 		if ( ! this.sendPhysicalMessage( { type: 'subscribed', room } ) ) {
-			return;
+			return false;
 		}
-		setupWSConnection( roomSocket as unknown as WebSocket, this.request, { docName: room } );
+		roomConnection.open( onDone );
+		return true;
 	}
 
-	private unsubscribe( room: string ): void {
-		const roomSocket = this.rooms.get( room );
-		if ( ! roomSocket ) {
+	private unsubscribe( room: string, onDone: RoomWorkCallback ): boolean {
+		const roomConnection = this.rooms.get( room );
+		if ( ! roomConnection ) {
 			// A close can race with a room-scoped rejection or be repeated by the
 			// client, so leaving an unknown room is intentionally idempotent.
-			return;
+			return false;
 		}
-		this.closeRoom( roomSocket, 'client_unsubscribe' );
+		this.closeRoom( roomConnection, 'client_unsubscribe', onDone );
+		return true;
 	}
 
-	private closeRoom( roomSocket: RoomWebSocket, reason: RoomConnectionCloseReason ): void {
-		this.expectedRoomCloses.set( roomSocket, reason );
-		roomSocket.close();
+	private closeRoom(
+		roomConnection: RoomConnection,
+		reason: RoomConnectionCloseReason,
+		onDone?: RoomWorkCallback
+	): void {
+		this.expectedRoomCloses.set( roomConnection, reason );
+		roomConnection.close( onDone );
 	}
 
 	private rejectAuthorizationBypass( room: string ): void {

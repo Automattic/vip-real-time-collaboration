@@ -23,6 +23,7 @@ import { MULTIPLEX_SUBPROTOCOL } from './protocol';
 import './types';
 import { getRequestPathname } from './utils';
 
+import type { RoomBackend } from './room-backend';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { WebSocket } from 'ws';
@@ -34,6 +35,8 @@ export interface RtcServer {
 
 interface RtcServerOptions {
 	connectionTimeout: number;
+	/** Holds the rooms. The default holds them in the calling thread. */
+	roomBackend?: RoomBackend;
 }
 
 function requestedProtocols( request: IncomingMessage ): string[] {
@@ -61,6 +64,12 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 	const server = http.createServer( ( request, response ) => {
 		const pathname = getRequestPathname( request );
 		if ( [ '/cache-healthcheck', '/health', '/ready' ].includes( pathname ) ) {
+			// A stalled room worker does not recover, and only a restart frees its rooms.
+			if ( options.roomBackend?.isHealthy?.() === false ) {
+				response.writeHead( 503, { 'Content-Type': 'text/plain' } );
+				response.end( 'Room worker stalled' );
+				return;
+			}
 			response.writeHead( 200, { 'Content-Type': 'text/plain' } );
 			response.end( 'OK' );
 			return;
@@ -120,7 +129,7 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 				recordMessage( data, isBinary );
 			} );
 
-			new MultiplexSession( ws, request, initialGrant, JWT_SECRET ).start();
+			new MultiplexSession( ws, initialGrant, JWT_SECRET, options.roomBackend ).start();
 
 			recordConnectionOpen( wss, { wpClientId } );
 			// Close each connection a random amount early, so clients do not all reconnect at once.
