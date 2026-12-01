@@ -119,14 +119,14 @@ const reconnectionTimeHistogram = new Histogram( {
 const messageDurationHistogram = new Histogram( {
 	name: `${ METRICS_NAMESPACE }_message_duration_seconds`,
 	help: 'Time to handle one inbound multiplex message, by message type and room kind',
-	labelNames: [ 'type', 'room_kind' ],
+	labelNames: [ 'type', 'room_kind', 'is_collection' ],
 	buckets: [ 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 3, 10 ], // 100µs to 10s
 } );
 
 const syncReplyBytesHistogram = new Histogram( {
 	name: `${ METRICS_NAMESPACE }_sync_reply_bytes`,
 	help: 'Size of each sync step 2 reply to a client, by room kind. A client with no document state receives the full document.',
-	labelNames: [ 'room_kind' ],
+	labelNames: [ 'room_kind', 'is_collection' ],
 	buckets: exponentialBuckets( 1024, 4, 8 ), // 1 KiB to 16 MiB
 } );
 
@@ -188,31 +188,64 @@ export function getMessageType( message: ProtocolMessage ): MessageType {
 	}
 }
 
-// Room names are `site-{blogId}/{entityKind}/{entityName}-{objectId}`, where the
-// object ID is a post ID or `collection`. Dropping the blog and post IDs keeps
-// the label bounded by the site's entity types: `postType/post` for one post, and
-// `postType/wp_block:collection` for a collection.
-const ROOM_NAME_PATTERN = /^site-\d+\/([^/]+\/.+)-(\d+|collection)$/;
+export interface RoomLabels {
+	room_kind:
+		| 'postType/post'
+		| 'postType/other'
+		| 'taxonomy/category'
+		| 'taxonomy/post_tag'
+		| 'taxonomy/other'
+		| 'root/comment'
+		| 'root/other'
+		| 'other';
+	is_collection: 'true' | 'false';
+}
 
-export function getRoomKind( room: string ): string {
+export const UNKNOWN_ROOM_LABELS: RoomLabels = { room_kind: 'other', is_collection: 'false' };
+
+// Room names are `site-{blogId}/{entityKind}/{entityName}-{objectId}`, where the
+// object ID is a post ID or `collection`.
+const ROOM_NAME_PATTERN = /^site-\d+\/([^/]+)\/(.+)-(\d+|collection)$/;
+
+// A logged-in user can get a signed grant for a room with any entity kind and
+// name, so the text of a room name must never become a label value. Each
+// entity type that is not in this list maps to an `other` value.
+const KNOWN_ROOM_KINDS = new Map< string, RoomLabels[ 'room_kind' ] >( [
+	[ 'postType/post', 'postType/post' ],
+	[ 'taxonomy/category', 'taxonomy/category' ],
+	[ 'taxonomy/post_tag', 'taxonomy/post_tag' ],
+	[ 'root/comment', 'root/comment' ],
+] );
+const OTHER_ROOM_KINDS = new Map< string, RoomLabels[ 'room_kind' ] >( [
+	[ 'postType', 'postType/other' ],
+	[ 'taxonomy', 'taxonomy/other' ],
+	[ 'root', 'root/other' ],
+] );
+
+export function getRoomLabels( room: string ): RoomLabels {
 	const match = ROOM_NAME_PATTERN.exec( room );
 	if ( ! match ) {
-		return 'other';
+		return UNKNOWN_ROOM_LABELS;
 	}
-	const [ , entityType = 'other', objectId ] = match;
-	return objectId === 'collection' ? `${ entityType }:collection` : entityType;
+	const [ , entityKind = '', entityName = '', objectId ] = match;
+	const roomKind =
+		KNOWN_ROOM_KINDS.get( `${ entityKind }/${ entityName }` ) ?? OTHER_ROOM_KINDS.get( entityKind );
+	if ( ! roomKind ) {
+		return UNKNOWN_ROOM_LABELS;
+	}
+	return { room_kind: roomKind, is_collection: objectId === 'collection' ? 'true' : 'false' };
 }
 
 export function recordMessageDuration(
 	type: MessageType,
-	roomKind: string,
+	roomLabels: RoomLabels,
 	durationSeconds: number
 ): void {
-	messageDurationHistogram.observe( { type, room_kind: roomKind }, durationSeconds );
+	messageDurationHistogram.observe( { type, ...roomLabels }, durationSeconds );
 }
 
-export function recordSyncReplyBytes( roomKind: string, bytes: number ): void {
-	syncReplyBytesHistogram.observe( { room_kind: roomKind }, bytes );
+export function recordSyncReplyBytes( roomLabels: RoomLabels, bytes: number ): void {
+	syncReplyBytesHistogram.observe( { ...roomLabels }, bytes );
 }
 
 export function recordRoomOpen(): void {

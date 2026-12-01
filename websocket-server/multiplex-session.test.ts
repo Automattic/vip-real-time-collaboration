@@ -232,13 +232,18 @@ async function messageDurationCountMetric( type: string, roomKind: string ): Pro
 
 async function postSyncReplyBytesMetric(): Promise< { count: number; sum: number } > {
 	const metric = await register.getSingleMetricAsString( 'wpvip_rtc_sync_reply_bytes' );
-	const count = metric.match(
-		/^wpvip_rtc_sync_reply_bytes_count\{room_kind="postType\/post"\} (\d+)$/m
-	);
-	const sum = metric.match(
-		/^wpvip_rtc_sync_reply_bytes_sum\{room_kind="postType\/post"\} (\d+)$/m
-	);
-	return { count: count ? Number( count[ 1 ] ) : 0, sum: sum ? Number( sum[ 1 ] ) : 0 };
+	const value = ( suffix: string ): number => {
+		const match = metric
+			.split( '\n' )
+			.find(
+				line =>
+					line.startsWith( `wpvip_rtc_sync_reply_bytes_${ suffix }{` ) &&
+					line.includes( 'room_kind="postType/post"' ) &&
+					line.includes( 'is_collection="false"' )
+			);
+		return match ? Number( match.split( ' ' ).pop() ) : 0;
+	};
+	return { count: value( 'count' ), sum: value( 'sum' ) };
 }
 
 describe( 'MultiplexSession', () => {
@@ -854,6 +859,32 @@ describe( 'MultiplexSession', () => {
 				{ ...record, suppressed: 1 },
 			]
 		);
+		physical.close();
+	} );
+
+	it( 'logs the room connection count from before a slow unsubscribe', testContext => {
+		const room = 'site-7/postType/post-42';
+		const payload = tokenPayload( { room_name: room } );
+		const { physical, session } = createSession( payload );
+		session.start();
+		subscribeBootstrapRoom( physical, payload );
+
+		// On a fake clock, each message takes 600 ms. The clock starts far ahead of
+		// real time, so that a record from an earlier test cannot rate-limit this one.
+		let now = 2_000_000_000;
+		testContext.mock.method( performance, 'now', () => ( now += 600 ) );
+		const warn = testContext.mock.method( console, 'warn', () => undefined );
+
+		// The unsubscribe removes the only connection of the room.
+		physical.receive( { type: 'unsubscribe', room } );
+
+		assert.strictEqual( warn.mock.callCount(), 1 );
+		const record = JSON.parse( String( warn.mock.calls[ 0 ]?.arguments[ 0 ] ) ) as Record<
+			string,
+			unknown
+		>;
+		assert.strictEqual( record.type, 'unsubscribe' );
+		assert.strictEqual( record.room_connections, 1 );
 		physical.close();
 	} );
 

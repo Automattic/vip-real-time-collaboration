@@ -10,7 +10,8 @@ import {
 import { CONNECTION_TIMEOUT_CLOSE } from './config';
 import {
 	getMessageType,
-	getRoomKind,
+	UNKNOWN_ROOM_LABELS,
+	getRoomLabels,
 	recordConnectionFailure,
 	recordMessageDuration,
 	recordPeakRoomsPerConnection,
@@ -129,17 +130,18 @@ export class MultiplexSession {
 		// Dispatch runs the Yjs handler and the fan-out to the room synchronously,
 		// so timing this one call covers all work for the message.
 		const wasSubscribed = this.rooms.has( message.room );
+		const connectionsBefore = docs.get( message.room )?.conns.size ?? 0;
 		const startTime = performance.now();
 		this.dispatchMessage( message );
 		const durationSeconds = ( performance.now() - startTime ) / 1000;
 
-		// Only label rooms that this session subscribed to, so that room names a
-		// client sends cannot create unbounded metric series.
+		// Only label rooms that this session subscribed to. A room without a grant
+		// is not a real room of that kind.
 		const isSubscribed = wasSubscribed || this.rooms.has( message.room );
 		const type = getMessageType( message );
 		recordMessageDuration(
 			type,
-			isSubscribed ? getRoomKind( message.room ) : 'other',
+			isSubscribed ? getRoomLabels( message.room ) : UNKNOWN_ROOM_LABELS,
 			durationSeconds
 		);
 
@@ -150,7 +152,9 @@ export class MultiplexSession {
 				type,
 				bytes: bytes.byteLength,
 				duration_ms: Math.round( durationSeconds * 1000 ),
-				room_connections: docs.get( message.room )?.conns.size ?? 0,
+				// A subscribe adds a connection and an unsubscribe removes one, so
+				// report the larger count from before and after the message.
+				room_connections: Math.max( connectionsBefore, docs.get( message.room )?.conns.size ?? 0 ),
 			} );
 		}
 	};
@@ -281,12 +285,12 @@ export class MultiplexSession {
 	}
 
 	private addRoom( room: string ): void {
-		const roomKind = getRoomKind( room );
+		const roomLabels = getRoomLabels( room );
 		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
 			const message = { type: 'data' as const, room, payload };
 			// The server sends sync step 2 only in reply to a client's sync step 1.
 			if ( getMessageType( message ) === 'sync_step2' ) {
-				recordSyncReplyBytes( roomKind, payload.byteLength );
+				recordSyncReplyBytes( roomLabels, payload.byteLength );
 			}
 			this.sendPhysicalMessage( message, callback );
 		} );
