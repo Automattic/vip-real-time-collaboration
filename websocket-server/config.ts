@@ -35,6 +35,13 @@ export const ROOM_WORKERS = parseIntFromEnv(
 export const ROOM_WORKER_STALL_TIMEOUT =
 	parseIntFromEnv( process.env.VIP_RTC_WS_ROOM_WORKER_STALL_SECONDS, 30 ) * 1000;
 
+// A room worker that fails or stalls is replaced. After this many replacements of one worker, the process stops.
+export const MAX_ROOM_WORKER_RESTARTS = 5;
+
+// Time that open connections get to close after a shutdown signal.
+export const SHUTDOWN_TIMEOUT =
+	parseIntFromEnv( process.env.VIP_RTC_WS_SHUTDOWN_TIMEOUT_SECONDS, 5 ) * 1000;
+
 export const CONNECTION_TIMEOUT_CLOSE = {
 	code: 4001,
 	reason: 'Connection timed out. Reconnect.',

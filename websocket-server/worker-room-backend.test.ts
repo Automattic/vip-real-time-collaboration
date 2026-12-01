@@ -5,16 +5,18 @@ import jwt from 'jsonwebtoken';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { after, afterEach, before, describe, it } from 'node:test';
+import fs from 'node:fs';
+import { join } from 'node:path';
+import { after, afterEach, before, describe, it, mock } from 'node:test';
 import { register } from 'prom-client';
 import { WebSocket } from 'ws';
 import * as Y from 'yjs';
 
 import { JWT_SECRET } from './config';
 import { decodeMessage, encodeMessage, MULTIPLEX_SUBPROTOCOL } from './protocol';
-import { localRoomBackend, type RoomBackend } from './room-backend';
-import { createRtcServer, type RtcServer } from './server';
+import { closeRtcServer, createRtcServer, type RtcServer } from './server';
 import { createWorkerRoomBackend, type WorkerRoomBackend } from './worker-room-backend';
 
 import type { AddressInfo } from 'node:net';
@@ -62,6 +64,7 @@ async function waitFor( condition: () => boolean | Promise< boolean > ): Promise
 class TestClient {
 	public readonly documents = new Map< string, Y.Doc >();
 	public readonly closedRooms = new Map< string, number >();
+	public physicalCloseCode: number | undefined;
 	private socket!: WebSocket;
 
 	public constructor(
@@ -73,6 +76,9 @@ class TestClient {
 		const auth = grant( roomAt( 0 ), this.clientId, this.userId );
 		this.socket = new WebSocket( `${ baseUrl }/_ws/vip-rtc?auth=${ auth }`, MULTIPLEX_SUBPROTOCOL );
 		this.socket.on( 'message', data => this.handleMessage( data as Uint8Array ) );
+		this.socket.on( 'close', code => {
+			this.physicalCloseCode = code;
+		} );
 		await once( this.socket, 'open' );
 	}
 
@@ -255,35 +261,148 @@ describe( 'worker room backend', () => {
 	} );
 } );
 
-describe( 'health endpoints', () => {
-	async function healthStatus( roomBackend: RoomBackend ): Promise< number[] > {
-		const { server } = createRtcServer( { connectionTimeout: 60_000, roomBackend } );
-		server.listen( 0, '127.0.0.1' );
-		await once( server, 'listening' );
-		const baseUrl = `http://127.0.0.1:${ ( server.address() as AddressInfo ).port }`;
-		try {
-			const responses = await Promise.all(
-				[ '/cache-healthcheck', '/health', '/ready' ].map( path =>
-					fetch( `${ baseUrl }${ path }` )
-				)
-			);
-			return responses.map( response => response.status );
-		} finally {
-			await new Promise< void >( resolve => server.close( () => resolve() ) );
-		}
+// `test-room-worker.ts` fails on a room named `crash` and never returns on a room named `stall`.
+const FAULTY_WORKER_PATH = join( __dirname, 'test-room-worker.ts' );
+
+interface WorkerLogRecord {
+	level: string;
+	event: string;
+	worker: string;
+	failures: number;
+	lost_room_connections: number;
+	error: { message: string };
+}
+
+function parseLogRecords( lines: string[] ): WorkerLogRecord[] {
+	return lines
+		.filter( line => line.startsWith( '{"timestamp":' ) )
+		.map( line => JSON.parse( line ) as WorkerLogRecord );
+}
+
+describe( 'worker replacement', () => {
+	let backend: WorkerRoomBackend;
+	let rtcServer: RtcServer;
+	let logLines: string[];
+	const testClients: TestClient[] = [];
+
+	// One worker, so that the faulty room and the healthy room share it.
+	async function startServer( stallTimeout?: number ): Promise< string > {
+		logLines = [];
+		mock.method( fs, 'writeSync', ( _fd: number, line: string ) => {
+			logLines.push( line );
+			return Buffer.byteLength( line );
+		} );
+		backend = createWorkerRoomBackend( 1, { stallTimeout, workerPath: FAULTY_WORKER_PATH } );
+		rtcServer = createRtcServer( { connectionTimeout: 60_000, roomBackend: backend } );
+		rtcServer.server.listen( 0, '127.0.0.1' );
+		await once( rtcServer.server, 'listening' );
+		return `ws://127.0.0.1:${ ( rtcServer.server.address() as AddressInfo ).port }`;
 	}
 
-	it( 'returns 200 when the room workers are not stalled', async () => {
-		const backend = createWorkerRoomBackend( WORKER_COUNT );
-		try {
-			assert.deepStrictEqual( await healthStatus( backend ), [ 200, 200, 200 ] );
-		} finally {
-			await backend.close();
-		}
+	async function connectClient( baseUrl: string, clientId: string ): Promise< TestClient > {
+		const client = new TestClient( clientId, 1 );
+		testClients.push( client );
+		await client.connect( baseUrl );
+		return client;
+	}
+
+	afterEach( async () => {
+		await Promise.all( testClients.splice( 0 ).map( client => client.close() ) );
+		rtcServer.wss.close();
+		await new Promise< void >( resolve => rtcServer.server.close( () => resolve() ) );
+		await backend.close();
+		mock.restoreAll();
 	} );
 
-	it( 'returns 503 when the room backend is not healthy', async () => {
-		const backend: RoomBackend = { ...localRoomBackend, isHealthy: () => false };
-		assert.deepStrictEqual( await healthStatus( backend ), [ 503, 503, 503 ] );
+	for ( const [ fault, event, stallTimeout ] of [
+		[ 'crash', 'room_worker_failed', undefined ],
+		[ 'stall', 'room_worker_stalled', 1500 ],
+	] as const ) {
+		it( `replaces a worker after a ${ fault } and lets its clients subscribe again`, async () => {
+			const baseUrl = await startServer( stallTimeout );
+			const room = roomAt( 0 );
+			const writer = await connectClient( baseUrl, 'client-writer' );
+			const reader = await connectClient( baseUrl, 'client-reader' );
+			writer.subscribe( room ).getText( 'content' ).insert( 0, 'before' );
+			const readerText = reader.subscribe( room ).getText( 'content' );
+			await waitFor( () => readerText.toJSON() === 'before' );
+
+			writer.subscribe( `site-7/postType/${ fault }-1` );
+
+			// The room connections of the lost worker close with the code that makes a client retry.
+			await waitFor( () => writer.closedRooms.size === 2 && reader.closedRooms.size === 1 );
+			assert.strictEqual( writer.closedRooms.get( room ), 4005 );
+			assert.strictEqual( reader.closedRooms.get( room ), 4005 );
+			assert.strictEqual( writer.physicalCloseCode, undefined );
+			assert.strictEqual( reader.physicalCloseCode, undefined );
+
+			const records = parseLogRecords( logLines );
+			assert.strictEqual( records.length, 1 );
+			assert.strictEqual( records[ 0 ]?.event, event );
+			assert.strictEqual( records[ 0 ]?.worker, '0' );
+			assert.strictEqual( records[ 0 ]?.failures, 1 );
+			assert.strictEqual( records[ 0 ]?.lost_room_connections, 3 );
+
+			// The new worker has no document. The writer subscribes again and sends its own copy.
+			const rejoinedReader = await connectClient( baseUrl, 'client-rejoined' );
+			writer.subscribe( room ).getText( 'content' ).insert( 0, 'after' );
+			const rejoinedText = rejoinedReader.subscribe( room ).getText( 'content' );
+			await waitFor( () => rejoinedText.toJSON() === 'after' );
+		} );
+	}
+
+	it( 'stops the process when a worker fails after five restarts', () => {
+		// Reuse the test runner's loader, including when npm runs tsx from its cache.
+		const loaderArgs = process.execArgv.flatMap( ( arg, index ) =>
+			arg === '--require' || arg === '--import' ? process.execArgv.slice( index, index + 2 ) : []
+		);
+		const child = spawnSync(
+			process.execPath,
+			[
+				...loaderArgs,
+				'--eval',
+				`
+				process.env.VIP_RTC_WS_AUTH_SECRET = 'test-secret';
+				const { createWorkerRoomBackend } = require('./worker-room-backend.ts');
+				const backend = createWorkerRoomBackend( 1, { workerPath: './test-room-worker.ts' } );
+				const crash = () =>
+					backend.createConnection( 'crash', { send() {}, onClose: () => setImmediate( crash ) } ).open();
+				crash();
+				`,
+			],
+			{
+				cwd: __dirname,
+				encoding: 'utf8',
+				timeout: 30_000,
+				env: { ...process.env, NODE_OPTIONS: '' },
+			}
+		);
+		assert.ifError( child.error );
+		assert.strictEqual( child.status, 1, child.stderr );
+
+		const records = parseLogRecords( child.stderr.split( '\n' ) );
+		assert.deepStrictEqual(
+			records.map( record => record.failures ),
+			[ 1, 2, 3, 4, 5, 6 ]
+		);
+		assert.match( child.stderr, /Room worker 0 was restarted 5 times and failed again/ );
+	} );
+} );
+
+describe( 'server shutdown', () => {
+	it( 'closes each connection with the reconnect code and stops accepting connections', async () => {
+		const rtcServer = createRtcServer( { connectionTimeout: 60_000 } );
+		rtcServer.server.listen( 0, '127.0.0.1' );
+		await once( rtcServer.server, 'listening' );
+		const port = ( rtcServer.server.address() as AddressInfo ).port;
+		const client = new TestClient( 'client-shutdown', 1 );
+		await client.connect( `ws://127.0.0.1:${ port }` );
+
+		await closeRtcServer( rtcServer, 5000 );
+
+		await waitFor( () => client.physicalCloseCode !== undefined );
+		assert.strictEqual( client.physicalCloseCode, 4001 );
+		assert.strictEqual( rtcServer.wss.clients.size, 0 );
+		assert.strictEqual( rtcServer.server.listening, false );
 	} );
 } );

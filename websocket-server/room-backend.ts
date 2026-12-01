@@ -38,8 +38,6 @@ export interface RoomConnection {
 /** Holds the Yjs documents and runs the y-websocket protocol for each room. */
 export interface RoomBackend {
 	createConnection( room: string, handlers: RoomConnectionHandlers ): RoomConnection;
-	/** False when the backend cannot serve its rooms. A backend without this method is always healthy. */
-	isHealthy?(): boolean;
 }
 
 function roomConnectionCount( room: string ): number {

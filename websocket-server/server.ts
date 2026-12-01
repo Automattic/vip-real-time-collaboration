@@ -64,12 +64,6 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 	const server = http.createServer( ( request, response ) => {
 		const pathname = getRequestPathname( request );
 		if ( [ '/cache-healthcheck', '/health', '/ready' ].includes( pathname ) ) {
-			// A stalled room worker does not recover, and only a restart frees its rooms.
-			if ( options.roomBackend?.isHealthy?.() === false ) {
-				response.writeHead( 503, { 'Content-Type': 'text/plain' } );
-				response.end( 'Room worker stalled' );
-				return;
-			}
 			response.writeHead( 200, { 'Content-Type': 'text/plain' } );
 			response.end( 'OK' );
 			return;
@@ -147,4 +141,43 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 	} );
 
 	return { server, wss };
+}
+
+/**
+ * Stop accepting connections and tell each client to reconnect. A client that
+ * receives the close frame reconnects at once. Without it, the client must first
+ * detect that its socket is dead.
+ *
+ * Resolves when all connections are closed. Connections that are still open
+ * after `timeout` milliseconds are destroyed.
+ */
+export async function closeRtcServer(
+	{ server, wss }: RtcServer,
+	timeout: number
+): Promise< void > {
+	server.close();
+
+	const clients = Array.from( wss.clients );
+	await new Promise< void >( resolve => {
+		let openCount = clients.length;
+		if ( openCount === 0 ) {
+			resolve();
+			return;
+		}
+		const timer = setTimeout( () => {
+			for ( const client of clients ) {
+				client.terminate();
+			}
+		}, timeout );
+		for ( const client of clients ) {
+			client.once( 'close', () => {
+				openCount -= 1;
+				if ( openCount === 0 ) {
+					clearTimeout( timer );
+					resolve();
+				}
+			} );
+			client.close( CONNECTION_TIMEOUT_CLOSE.code, CONNECTION_TIMEOUT_CLOSE.reason );
+		}
+	} );
 }

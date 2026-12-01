@@ -4,10 +4,11 @@ import {
 	DEFAULT_PORT,
 	JWT_SECRET,
 	ROOM_WORKERS,
+	SHUTDOWN_TIMEOUT,
 } from './config';
 import { logServerError } from './error-logging';
 import { createMetricsServer, startMetricsMaintenanceLoop } from './metrics';
-import { createRtcServer } from './server';
+import { closeRtcServer, createRtcServer } from './server';
 import { createWorkerRoomBackend } from './worker-room-backend';
 
 // Observe fatal errors without keeping a process with an uncaught exception alive.
@@ -35,6 +36,20 @@ server.listen( port, host, (): void => {
 		`WebSocket server running at ws://${ host }:${ port } with ${ ROOM_WORKERS } room workers`
 	);
 } );
+
+// A deploy stops the process with SIGTERM. Tell each client to reconnect before the process exits.
+let shuttingDown = false;
+function shutDown( signal: NodeJS.Signals ): void {
+	if ( shuttingDown ) {
+		return;
+	}
+	shuttingDown = true;
+	// eslint-disable-next-line no-console
+	console.log( `${ signal } received. Closing ${ wss.clients.size } connections.` );
+	void closeRtcServer( { server, wss }, SHUTDOWN_TIMEOUT ).then( () => process.exit( 0 ) );
+}
+process.on( 'SIGTERM', shutDown );
+process.on( 'SIGINT', shutDown );
 
 if ( process.env.METRICS_PORT ) {
 	const metricsPort = parseInt( process.env.METRICS_PORT, 10 );

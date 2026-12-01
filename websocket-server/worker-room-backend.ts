@@ -6,13 +6,18 @@
  * grants, and encodes the frames that it sends. Each room belongs to one
  * worker, chosen by a hash of the room name. That worker holds the Y.Doc and
  * runs the y-websocket protocol for all connections to the room.
+ *
+ * A worker that fails or stalls is replaced by a new worker in the same
+ * position. Its rooms are lost, so each of its room connections closes, and
+ * the clients subscribe again. The rooms of the other workers are not affected.
  */
 
 import { extname, join } from 'node:path';
 import { Worker, type Transferable } from 'node:worker_threads';
 import { Gauge } from 'prom-client';
 
-import { ROOM_WORKER_STALL_TIMEOUT } from './config';
+import { MAX_ROOM_WORKER_RESTARTS, ROOM_WORKER_STALL_TIMEOUT } from './config';
+import { logServerError } from './error-logging';
 
 import type {
 	RoomBackend,
@@ -22,6 +27,13 @@ import type {
 } from './room-backend';
 import type { RoomSender } from './room-websocket';
 import type { RoomWorkerReply, RoomWorkerRequest } from './room-worker';
+
+export interface WorkerRoomBackendOptions {
+	/** Milliseconds without a reply, with requests pending, after which a worker is replaced. */
+	stallTimeout?: number;
+	/** The worker entry point. Tests use this to load a worker that can fail. */
+	workerPath?: string;
+}
 
 export interface WorkerRoomBackend extends RoomBackend {
 	/** Stop the workers. All rooms are lost. */
@@ -65,50 +77,36 @@ function hashRoom( room: string ): number {
 	return hash;
 }
 
-/** The main-thread side of one worker thread. */
+/** The main-thread side of one worker position. It outlives the worker threads that fill it. */
 class RoomWorker {
 	public readonly label: string;
-	private readonly worker: Worker;
+	private worker: Worker;
 	private readonly connections = new Map< number, { send: RoomSender; finish: () => void } >();
 	// Callbacks by request number. The worker replies in request order, so a
 	// count of the replies identifies the request of each reply.
 	private readonly callbacks = new Map< number, RoomWorkCallback >();
 	private requestCount = 0;
 	private replyCount = 0;
+	// Never reset, so that a connection of a replaced worker cannot share an ID with a new one.
 	private nextConnectionId = 0;
+	private failures = 0;
 	private closing = false;
 	// The time of the last reply, or of the first request after the worker had none pending.
 	private lastProgressTime = performance.now();
 	private lastUtilization: EventLoopUtilization;
 
-	public constructor( index: number ) {
+	public constructor(
+		index: number,
+		private readonly workerPath: string,
+		private readonly stallTimeout: number
+	) {
 		this.label = String( index );
-		// The extension is `.ts` under tsx and `.js` in the compiled output.
-		this.worker = new Worker( join( __dirname, `room-worker${ extname( __filename ) }` ) );
+		this.worker = this.startThread();
 		this.lastUtilization = this.worker.performance.eventLoopUtilization();
-		this.worker.on( 'message', this.handleReply );
-		// The rooms of a failed worker are lost and its connections cannot recover.
-		// Fail the process, as an uncaught exception in the main thread does.
-		this.worker.on( 'error', error => {
-			throw error;
-		} );
-		this.worker.on( 'exit', code => {
-			if ( ! this.closing ) {
-				throw new Error( `Room worker ${ this.label } exited with code ${ code }` );
-			}
-		} );
 	}
 
 	public get pendingRequests(): number {
 		return this.requestCount - this.replyCount;
-	}
-
-	/** True when the worker has pending requests and has sent no reply for the stall timeout. */
-	public get stalled(): boolean {
-		return (
-			this.pendingRequests > 0 &&
-			performance.now() - this.lastProgressTime > ROOM_WORKER_STALL_TIMEOUT
-		);
 	}
 
 	public eventLoopUtilization(): number {
@@ -119,6 +117,23 @@ class RoomWorker {
 		);
 		this.lastUtilization = current;
 		return utilization;
+	}
+
+	/** Replace the worker when it has pending requests and has sent no reply for the stall timeout. */
+	public replaceIfStalled(): void {
+		if (
+			this.pendingRequests === 0 ||
+			performance.now() - this.lastProgressTime <= this.stallTimeout
+		) {
+			return;
+		}
+		const stalledThread = this.worker;
+		this.replace(
+			'room_worker_stalled',
+			new Error( `Room worker sent no reply for ${ this.stallTimeout } ms` )
+		);
+		// `terminate()` also stops a thread that does not return to its event loop.
+		void stalledThread.terminate();
 	}
 
 	public createConnection( room: string, handlers: RoomConnectionHandlers ): RoomConnection {
@@ -166,6 +181,62 @@ class RoomWorker {
 		await this.worker.terminate();
 	}
 
+	private startThread(): Worker {
+		const thread = new Worker( this.workerPath );
+		let failure: unknown;
+		// A replaced thread can still emit events. Only the current thread counts.
+		thread.on( 'message', ( reply: RoomWorkerReply ) => {
+			if ( this.worker === thread ) {
+				this.handleReply( reply );
+			}
+		} );
+		// An uncaught error in the worker emits 'error' and then 'exit'.
+		thread.on( 'error', error => {
+			failure = error;
+		} );
+		thread.on( 'exit', code => {
+			if ( this.worker === thread && ! this.closing ) {
+				this.replace(
+					'room_worker_failed',
+					failure ?? new Error( `Room worker exited with code ${ code }` )
+				);
+			}
+		} );
+		return thread;
+	}
+
+	/**
+	 * Start a new worker thread in this position and close the room connections
+	 * of the old one. The caller stops the old thread if it still runs.
+	 */
+	private replace( event: 'room_worker_failed' | 'room_worker_stalled', error: unknown ): void {
+		const lostConnections = Array.from( this.connections.values() );
+		this.failures += 1;
+		logServerError( 'error', event, error, {
+			worker: this.label,
+			failures: this.failures,
+			lost_room_connections: lostConnections.length,
+		} );
+		// A request that always fails the worker would restart it without end.
+		// Stop the process, as an uncaught exception in the main thread does.
+		if ( this.failures > MAX_ROOM_WORKER_RESTARTS ) {
+			throw new Error(
+				`Room worker ${ this.label } was restarted ${ MAX_ROOM_WORKER_RESTARTS } times and failed again`
+			);
+		}
+
+		this.worker = this.startThread();
+		this.lastUtilization = this.worker.performance.eventLoopUtilization();
+		this.connections.clear();
+		this.callbacks.clear();
+		this.requestCount = 0;
+		this.replyCount = 0;
+		// Each session reports the close to its client, and the client subscribes again.
+		for ( const connection of lostConnections ) {
+			connection.finish();
+		}
+	}
+
 	private post(
 		request: RoomWorkerRequest,
 		onDone?: RoomWorkCallback,
@@ -181,7 +252,7 @@ class RoomWorker {
 		this.worker.postMessage( request, transfer );
 	}
 
-	private readonly handleReply = ( reply: RoomWorkerReply ): void => {
+	private handleReply( reply: RoomWorkerReply ): void {
 		for ( const [ id, payload ] of reply.sends ) {
 			this.connections.get( id )?.send( payload );
 		}
@@ -201,17 +272,33 @@ class RoomWorker {
 				callback( reply.done );
 			}
 		}
-	};
+	}
 }
 
-export function createWorkerRoomBackend( workerCount: number ): WorkerRoomBackend {
+export function createWorkerRoomBackend(
+	workerCount: number,
+	{
+		stallTimeout = ROOM_WORKER_STALL_TIMEOUT,
+		// The extension is `.ts` under tsx and `.js` in the compiled output.
+		workerPath = join( __dirname, `room-worker${ extname( __filename ) }` ),
+	}: WorkerRoomBackendOptions = {}
+): WorkerRoomBackend {
 	const workers = Array.from(
 		{ length: workerCount },
-		( _unused, index ) => new RoomWorker( index )
+		( _unused, index ) => new RoomWorker( index, workerPath, stallTimeout )
 	);
 	for ( const worker of workers ) {
 		roomWorkers.add( worker );
 	}
+	const stallCheck = setInterval(
+		() => {
+			for ( const worker of workers ) {
+				worker.replaceIfStalled();
+			}
+		},
+		Math.min( 1000, stallTimeout )
+	);
+	stallCheck.unref();
 
 	return {
 		createConnection( room, handlers ) {
@@ -221,10 +308,8 @@ export function createWorkerRoomBackend( workerCount: number ): WorkerRoomBacken
 			}
 			return worker.createConnection( room, handlers );
 		},
-		isHealthy() {
-			return workers.every( worker => ! worker.stalled );
-		},
 		async close() {
+			clearInterval( stallCheck );
 			for ( const worker of workers ) {
 				roomWorkers.delete( worker );
 			}

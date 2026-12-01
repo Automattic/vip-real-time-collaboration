@@ -12,7 +12,12 @@ function redactCredentials( value: string ): string {
 }
 
 /** Write one record before a fatal error can terminate the process. */
-export function logServerError( level: 'error' | 'fatal', event: string, error: unknown ): void {
+export function logServerError(
+	level: 'error' | 'fatal',
+	event: string,
+	error: unknown,
+	context: Record< string, number | string > = {}
+): void {
 	try {
 		// Do not serialize arbitrary error properties: they can contain requests or tokens.
 		const details =
@@ -36,6 +41,7 @@ export function logServerError( level: 'error' | 'fatal', event: string, error: 
 				service: 'vip-rtc-websocket-server',
 				event,
 				pid: process.pid,
+				...context,
 				error: details,
 			} ) + '\n'
 		);
