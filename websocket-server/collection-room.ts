@@ -26,9 +26,9 @@
  *    the earlier items of the tab that wrote it, and the server does not have
  *    those items, so Yjs would hold the update as pending and relay nothing.
  *    The server reads the save timestamp from the update and writes it to
- *    `state.savedAt` in its own document. All tabs get that write, the tab
- *    that saved included. That tab needs it, because the next server write
- *    depends on it.
+ *    `state.savedAt` in its own document. It skips the tab that saved so
+ *    that tab does not refetch its own save. Each other tab gets the full
+ *    server document, including any server writes it missed on its own saves.
  * 4. The server gives each new document a client ID that is above 2^32 and
  *    above the ID of each earlier document. Yjs uses the client ID to order
  *    competing writes to one map key, and the highest ID wins. Tabs use
@@ -156,10 +156,6 @@ export function setupCollectionConnection( socket: CollectionSocket, roomName: s
 		doc.clientID = lastServerClientId;
 
 		const sockets: CollectionRoom[ 'sockets' ] = new Set();
-		doc.on( 'update', ( update: Uint8Array ) => {
-			const message = encodeSyncMessage( SYNC_UPDATE, update );
-			sockets.forEach( target => send( target, message ) );
-		} );
 
 		// The y-websocket client closes a connection that receives no message for 30
 		// seconds. The normal path satisfies it with awareness broadcasts, which this
@@ -209,6 +205,12 @@ export function setupCollectionConnection( socket: CollectionSocket, roomName: s
 		const savedAt = readSaveTimestamp( message );
 		if ( savedAt !== null ) {
 			doc.getMap( 'state' ).set( 'savedAt', savedAt );
+			const update = encodeSyncMessage( SYNC_UPDATE, Y.encodeStateAsUpdate( doc ) );
+			for ( const target of sockets ) {
+				if ( target !== socket ) {
+					send( target, update );
+				}
+			}
 		}
 	} );
 }

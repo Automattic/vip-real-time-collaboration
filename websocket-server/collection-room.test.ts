@@ -198,21 +198,22 @@ describe( 'setupCollectionConnection', () => {
 		socket.close();
 	} );
 
-	it( 'relays a save to each tab, the tab that saved included', () => {
+	it( 'skips the saving tab and delivers the next peer save after consecutive local saves', () => {
 		const room = uniqueRoom();
 		const old = new Tab( room, documentWithOldHistory() );
 		const fresh = new Tab( room );
 
 		fresh.save( 1_800_000_000_001 );
-		assert.deepStrictEqual( old.remoteSaves, [ 1_800_000_000_001 ] );
-		assert.deepStrictEqual( fresh.remoteSaves, [ 1_800_000_000_001 ] );
+		fresh.save( 1_800_000_000_002 );
+		assert.deepStrictEqual( fresh.remoteSaves, [] );
+		assert.deepStrictEqual( old.remoteSaves, [ 1_800_000_000_001, 1_800_000_000_002 ] );
 
-		old.save( 1_800_000_000_002 );
-		assert.deepStrictEqual( old.remoteSaves.at( -1 ), 1_800_000_000_002 );
-		assert.deepStrictEqual( fresh.remoteSaves.at( -1 ), 1_800_000_000_002 );
+		old.save( 1_800_000_000_003 );
+		assert.deepStrictEqual( fresh.remoteSaves, [ 1_800_000_000_003 ] );
+		assert.deepStrictEqual( old.remoteSaves, [ 1_800_000_000_001, 1_800_000_000_002 ] );
 
 		for ( const tab of [ old, fresh ] ) {
-			assert.strictEqual( tab.savedAt, 1_800_000_000_002 );
+			assert.strictEqual( tab.savedAt, 1_800_000_000_003 );
 			assert.strictEqual( tab.hasPendingUpdates, false );
 		}
 	} );
@@ -246,10 +247,7 @@ describe( 'setupCollectionConnection', () => {
 		first.save( 1_800_000_000_003 );
 		late.save( 1_800_000_000_004 );
 
-		assert.deepStrictEqual(
-			late.remoteSaves.slice( -2 ),
-			[ 1_800_000_000_003, 1_800_000_000_004 ]
-		);
+		assert.deepStrictEqual( late.remoteSaves, [ 1_800_000_000_002, 1_800_000_000_003 ] );
 		assert.strictEqual( first.savedAt, 1_800_000_000_004 );
 		assert.strictEqual( late.hasPendingUpdates, false );
 	} );
@@ -321,7 +319,7 @@ describe( 'setupCollectionConnection', () => {
 		first.save( 1_800_000_000_001 );
 
 		assert.strictEqual( second.socket.sent.length, sentBefore );
-		assert.deepStrictEqual( first.remoteSaves, [ 1_800_000_000_001 ] );
+		assert.deepStrictEqual( first.remoteSaves, [] );
 	} );
 
 	it( 'sends an empty awareness message as a keepalive', t => {
