@@ -471,6 +471,27 @@ describe( 'MultiplexSession', () => {
 		physical.close();
 	} );
 
+	it( 'serves a collection room from a document that only the server writes', () => {
+		const room = 'site-7/taxonomy/category-collection';
+		const { physical, session } = createSession();
+		session.start();
+
+		physical.receive( { type: 'subscribe', room, grant: grant( { room_name: room } ) } );
+
+		// The server does not send sync step 1, and y-websocket-server has no document.
+		assert.deepStrictEqual( decoded( physical ), [ { type: 'subscribed', room } ] );
+		assert.strictEqual( docs.has( room ), false );
+
+		// Sync step 1 with an empty state vector.
+		physical.receive( { type: 'data', room, payload: Uint8Array.of( 0, 0, 1, 0 ) } );
+
+		const reply = decoded( physical )[ 1 ];
+		assertDataMessage( reply );
+		assert.strictEqual( reply.room, room );
+		assert.deepStrictEqual( Array.from( reply.payload.subarray( 0, 2 ) ), [ 0, 1 ] );
+		physical.close();
+	} );
+
 	it( 'routes authorized room data through the normal y-websocket message path', () => {
 		const { physical, session } = createSession();
 		session.start();

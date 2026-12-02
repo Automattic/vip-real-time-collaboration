@@ -1,5 +1,6 @@
 import { docs, setupWSConnection } from '@y/websocket-server/utils';
 
+import { isCollectionRoom, setupCollectionConnection } from './collection-room';
 import { encodeMessage } from './protocol';
 import { RoomWebSocket } from './room-websocket';
 
@@ -103,6 +104,11 @@ export const localRoomBackend: RoomBackend = {
 		return {
 			open: onDone =>
 				measure( () => {
+					// A collection room does not use y-websocket-server. See `collection-room.ts`.
+					if ( isCollectionRoom( room ) ) {
+						setupCollectionConnection( roomSocket, room );
+						return;
+					}
 					// `setupWSConnection` reads the request only when no document name is given.
 					setupWSConnection( roomSocket as unknown as WebSocket, {} as IncomingMessage, {
 						docName: room,

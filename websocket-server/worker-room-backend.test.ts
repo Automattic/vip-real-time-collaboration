@@ -151,6 +151,9 @@ class TestClient {
 			this.sendSync( message.room, SYNC_STEP_2, Y.encodeStateAsUpdate( document, body ) );
 		} else {
 			Y.applyUpdate( document, body, this );
+			if ( syncType === SYNC_STEP_2 ) {
+				document.emit( 'sync', [ true, document ] );
+			}
 		}
 	}
 }
@@ -238,6 +241,34 @@ describe( 'worker room backend', () => {
 			pending.map( value => value.labels ),
 			[ { worker: '0' }, { worker: '1' } ]
 		);
+	} );
+
+	it( 'sends collection saves only to the other client', async () => {
+		const room = 'site-7/postType/post-collection';
+		const writer = await connectClient( 'client-writer', 1 );
+		const reader = await connectClient( 'client-reader', 2 );
+		const writerDoc = writer.subscribe( room );
+		const readerDoc = reader.subscribe( room );
+		await waitFor( () => writerDoc.isSynced && readerDoc.isSynced );
+		const writerState = writerDoc.getMap( 'state' );
+		const readerState = readerDoc.getMap( 'state' );
+		// A client with history that the server must never store.
+		writerState.set( 'version', 1 );
+		const remoteSaves: unknown[] = [];
+		writerState.observe( ( event, transaction ) => {
+			if ( ! transaction.local && event.keysChanged.has( 'savedAt' ) ) {
+				remoteSaves.push( writerState.get( 'savedAt' ) );
+			}
+		} );
+
+		writerState.set( 'savedAt', 1_800_000_000_001 );
+		await waitFor( () => readerState.get( 'savedAt' ) === 1_800_000_000_001 );
+		readerState.set( 'savedAt', 1_800_000_000_002 );
+		await waitFor( () => writerState.get( 'savedAt' ) === 1_800_000_000_002 );
+
+		assert.deepStrictEqual( remoteSaves, [ 1_800_000_000_002 ] );
+		assert.strictEqual( readerState.get( 'version' ), undefined );
+		assert.strictEqual( docs.size, 0 );
 	} );
 
 	it( 'does not deliver room updates to a client that unsubscribed', async () => {
