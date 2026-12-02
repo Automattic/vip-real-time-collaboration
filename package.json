@@ -18,6 +18,9 @@
   ],
   "author": "Automattic",
   "license": "GPL-2.0-or-later",
+  "engines": {
+    "node": "26.x"
+  },
   "scripts": {
     "build": "npm run cmd:build",
     "check-types": "tsc --noEmit",
