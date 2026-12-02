@@ -26,5 +26,10 @@
     "@types/ws": "8.18.2",
     "typescript": "7.0.2",
     "yjs": "13.6.32"
+  },
+  "overrides": {
+    "@y/websocket-server": {
+      "ws": "6.2.7"
+    }
   }
 }
