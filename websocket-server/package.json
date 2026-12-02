@@ -4,6 +4,9 @@
   "private": true,
   "description": "WebSocket server for VIP Real-Time Collaboration",
   "main": "dist/index.js",
+  "engines": {
+    "node": "26.x"
+  },
   "scripts": {
     "build": "tsc",
     "dev": "npx tsx watch index.ts",
