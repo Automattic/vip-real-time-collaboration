@@ -23,6 +23,7 @@ import { MULTIPLEX_SUBPROTOCOL } from './protocol';
 import './types';
 import { getRequestPathname } from './utils';
 
+import type { RoomBackend } from './room-backend';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { WebSocket } from 'ws';
@@ -34,6 +35,8 @@ export interface RtcServer {
 
 interface RtcServerOptions {
 	connectionTimeout: number;
+	/** Holds the rooms. The default holds them in the calling thread. */
+	roomBackend?: RoomBackend;
 }
 
 function requestedProtocols( request: IncomingMessage ): string[] {
@@ -60,6 +63,12 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 	} );
 	const server = http.createServer( ( request, response ) => {
 		const pathname = getRequestPathname( request );
+		// The platform sends connections only to a ready server. Liveness uses `/health`.
+		if ( pathname === '/ready' && options.roomBackend?.isReady?.() === false ) {
+			response.writeHead( 503, { 'Content-Type': 'text/plain' } );
+			response.end( 'Room workers are starting' );
+			return;
+		}
 		if ( [ '/cache-healthcheck', '/health', '/ready' ].includes( pathname ) ) {
 			response.writeHead( 200, { 'Content-Type': 'text/plain' } );
 			response.end( 'OK' );
@@ -120,7 +129,7 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 				recordMessage( data, isBinary );
 			} );
 
-			new MultiplexSession( ws, request, initialGrant, JWT_SECRET ).start();
+			new MultiplexSession( ws, initialGrant, JWT_SECRET, options.roomBackend ).start();
 
 			recordConnectionOpen( wss, { wpClientId } );
 			// Close each connection a random amount early, so clients do not all reconnect at once.
@@ -138,4 +147,66 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 	} );
 
 	return { server, wss };
+}
+
+/**
+ * Stop accepting connections and tell each client to reconnect. A client that
+ * receives the close frame reconnects at once. Without it, the client must first
+ * detect that its socket is dead.
+ *
+ * Before the sockets close, the room backend finishes the work it already has,
+ * so that an edit it received still reaches the other clients of the room.
+ *
+ * Resolves when all connections are closed. Each of the two steps takes at most
+ * `timeout` milliseconds. Connections that are still open then are destroyed.
+ */
+export async function closeRtcServer(
+	{ server, wss }: RtcServer,
+	timeout: number,
+	roomBackend?: RoomBackend
+): Promise< void > {
+	server.close();
+
+	const clients = Array.from( wss.clients );
+	for ( const client of clients ) {
+		if ( client.readyState === client.OPEN ) {
+			client.pause();
+		}
+	}
+	await roomBackend?.drain?.( timeout );
+
+	await new Promise< void >( resolve => {
+		let openCount = clients.length;
+		if ( openCount === 0 ) {
+			resolve();
+			return;
+		}
+		const timer = setTimeout( () => {
+			for ( const client of clients ) {
+				client.terminate();
+			}
+		}, timeout );
+		for ( const client of clients ) {
+			if ( client.readyState === client.CLOSED ) {
+				openCount -= 1;
+				continue;
+			}
+			client.once( 'close', () => {
+				openCount -= 1;
+				if ( openCount === 0 ) {
+					clearTimeout( timer );
+					resolve();
+				}
+			} );
+			// A paused socket does not read the client's close frame.
+			if ( client.isPaused ) {
+				client.resume();
+			}
+			client.close( CONNECTION_TIMEOUT_CLOSE.code, CONNECTION_TIMEOUT_CLOSE.reason );
+		}
+		if ( openCount === 0 ) {
+			clearTimeout( timer );
+			resolve();
+		}
+	} );
 }

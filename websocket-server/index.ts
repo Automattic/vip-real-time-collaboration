@@ -1,7 +1,15 @@
-import { DEFAULT_CONNECTION_TIMEOUT, DEFAULT_HOST, DEFAULT_PORT, JWT_SECRET } from './config';
+import {
+	DEFAULT_CONNECTION_TIMEOUT,
+	DEFAULT_HOST,
+	DEFAULT_PORT,
+	JWT_SECRET,
+	ROOM_WORKERS,
+	SHUTDOWN_TIMEOUT,
+} from './config';
 import { logServerError } from './error-logging';
 import { createMetricsServer, startMetricsMaintenanceLoop } from './metrics';
-import { createRtcServer } from './server';
+import { closeRtcServer, createRtcServer } from './server';
+import { createWorkerRoomBackend } from './worker-room-backend';
 
 // Observe fatal errors without keeping a process with an uncaught exception alive.
 // With Node's default rejection policy, this also observes unhandled rejections.
@@ -19,12 +27,31 @@ const host = process.env.HOST || DEFAULT_HOST;
 const port = parseInt( process.env.PORT || '', 10 ) || DEFAULT_PORT;
 const connectionTimeout =
 	parseInt( process.env.CONNECTION_TIMEOUT || '', 10 ) || DEFAULT_CONNECTION_TIMEOUT;
-const { server, wss } = createRtcServer( { connectionTimeout } );
+const roomBackend = ROOM_WORKERS > 0 ? createWorkerRoomBackend( ROOM_WORKERS ) : undefined;
+const { server, wss } = createRtcServer( { connectionTimeout, roomBackend } );
 
 server.listen( port, host, (): void => {
 	// eslint-disable-next-line no-console
-	console.log( `WebSocket server running at ws://${ host }:${ port }` );
+	console.log(
+		`WebSocket server running at ws://${ host }:${ port } with ${ ROOM_WORKERS } room workers`
+	);
 } );
+
+// A deploy stops the process with SIGTERM. Tell each client to reconnect before the process exits.
+let shuttingDown = false;
+function shutDown( signal: NodeJS.Signals ): void {
+	if ( shuttingDown ) {
+		return;
+	}
+	shuttingDown = true;
+	// eslint-disable-next-line no-console
+	console.log( `${ signal } received. Closing ${ wss.clients.size } connections.` );
+	void closeRtcServer( { server, wss }, SHUTDOWN_TIMEOUT, roomBackend ).then( () =>
+		process.exit( 0 )
+	);
+}
+process.on( 'SIGTERM', shutDown );
+process.on( 'SIGINT', shutDown );
 
 if ( process.env.METRICS_PORT ) {
 	const metricsPort = parseInt( process.env.METRICS_PORT, 10 );
