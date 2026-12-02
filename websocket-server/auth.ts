@@ -1,6 +1,6 @@
 import { type JwtPayload } from 'jsonwebtoken';
 
-import { getRequestPathname, verifyJwtToken } from './utils';
+import { verifyJwtToken } from './utils';
 
 import type { IncomingMessage } from 'node:http';
 
@@ -74,21 +74,6 @@ export function verifyTokenGrantIgnoringExpiration(
 	secret: string
 ): SyncTokenPayload {
 	return verifyToken( token, secret, true );
-}
-
-export function validateLegacyRoomPath(
-	request: IncomingMessage,
-	jwtPayload: SyncTokenPayload
-): boolean {
-	const pathname = getRequestPathname( request );
-	if ( pathname === '/' || pathname === '/_ws' ) {
-		return false;
-	}
-
-	const roomNameFromUrl = pathname.startsWith( '/_ws/' )
-		? pathname.slice( '/_ws/'.length )
-		: pathname.slice( 1 );
-	return jwtPayload.room_name === roomNameFromUrl;
 }
 
 export function isRequestAuthenticated(

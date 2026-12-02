@@ -65,7 +65,7 @@ graph TB
 
 - **Provider registration** (`index.ts`): Replaces Gutenberg's default polling provider through the `sync.providers` filter
 - **WebSocket client** (`websocket-client.ts`): Creates authenticated Yjs providers and handles connection status, limits, and retry behavior
-- **Shared WebSocket adapter** (`shared-websocket.ts`): Optionally multiplexes several collaboration rooms over one physical WebSocket
+- **Shared WebSocket adapter** (`shared-websocket.ts`): Multiplexes all collaboration rooms on a page over one physical WebSocket
 - **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors
 - **Cryptographic utilities** (`utilities/crypto.ts`): Generates client identifiers, with a fallback for non-secure local development
 - **Logging System** (`utilities/logger.ts`): Environment-based logging levels for performance monitoring and debugging
@@ -181,7 +181,6 @@ Gutenberg manages collaborator presence and awareness UI. The VIP WebSocket prov
 
 - `VIP_RTC_WS_URL`: WebSocket server URL
 - `VIP_RTC_WS_AUTH_SECRET`: JWT secret for authentication
-- `VIP_RTC_WS_MULTIPLEXING_ENABLED`: Share one multiplexed WebSocket across all rooms (default: on, see 5.5)
 
 ### 5.2 WordPress Integration Features
 
@@ -205,9 +204,9 @@ Gutenberg manages collaborator presence and awareness UI. The VIP WebSocket prov
 
 ### 5.5 Multiplexed WebSocket Transport
 
-By default, all rooms in one editor session share a single physical WebSocket, and a small binary protocol (`vip-rtc-multiplex-v1`) routes each room's traffic over it. With multiplexing disabled, each collaboration room opens its own WebSocket.
+All rooms in one editor session share a single physical WebSocket, and a small binary protocol (`vip-rtc-multiplex-v1`) routes each room's traffic over it.
 
-Multiplexing is controlled by the `VIP_RTC_WS_MULTIPLEXING_ENABLED` PHP constant, passed to the editor through the `VIP_RTC` script data. It is on unless the constant is `false`, so an environment can be switched to either transport through its configuration, without a plugin release. The server accepts both transports at once: a client that offers the `vip-rtc-multiplex-v1` subprotocol gets multiplexing, and a client that offers none gets the legacy per-room handler.
+This is the only transport. The client opens the socket at `/_ws/vip-rtc` and offers the `vip-rtc-multiplex-v1` subprotocol. The server rejects an upgrade request that does not offer that subprotocol, or that uses another path, with HTTP 400.
 
 Every frame starts with the same prefix (version, type, room name) and ends with a type-specific tail. The room name is the routing key: each frame belongs to exactly one room, and both sides hand its payload to that room's socket and Yjs doc.
 
@@ -241,7 +240,7 @@ Room failures stay scoped to the room: a `4004` or `4005` close stops or retries
 ### 7.1 Performance Optimizations
 
 - **Efficient Serialization**: Yjs uses binary updates for synchronization
-- **Connection Pooling**: Optional multiplexing shares one physical WebSocket across several rooms
+- **Connection Pooling**: Multiplexing shares one physical WebSocket across all rooms on a page
 - **Connection Resilience**: Exponential backoff for WebSocket reconnection attempts
 - **Memory Management**: Cleanup of awareness states on disconnect
 

@@ -42,12 +42,11 @@ This starts WordPress at `http://localhost:8888` and the local WebSocket server 
 
 The following PHP constants are automatically defined in our development environment:
 
-| Variable                               | Value                     | Description                                  |
-| -------------------------------------- | ------------------------- | -------------------------------------------- |
-| `VIP_RTC_WS_URL`                       | `ws://localhost:1234/_ws` | WebSocket URL for Yjs sync provider          |
-| `VIP_RTC_WS_AUTH_SECRET`               | `vip_rtc_ws_auth_secret`  | Secret used to generate auth tokens          |
-| `VIP_RTC_WS_AUTH_TOKEN_EXPIRE_SECONDS` | `3600`                    | Auth token expiration in seconds             |
-| `VIP_RTC_WS_MULTIPLEXING_ENABLED`      | `true`                    | Share one multiplexed WebSocket across rooms |
+| Variable                               | Value                     | Description                         |
+| -------------------------------------- | ------------------------- | ----------------------------------- |
+| `VIP_RTC_WS_URL`                       | `ws://localhost:1234/_ws` | WebSocket URL for Yjs sync provider |
+| `VIP_RTC_WS_AUTH_SECRET`               | `vip_rtc_ws_auth_secret`  | Secret used to generate auth tokens |
+| `VIP_RTC_WS_AUTH_TOKEN_EXPIRE_SECONDS` | `3600`                    | Auth token expiration in seconds    |
 
 If you use a different development environment, ensure these variables are set accordingly. Note that `VIP_RTC_WS_AUTH_SECRET` must also be provided as an environment variable to the WebSocket server.
 
@@ -65,7 +64,7 @@ If you use a different development environment, ensure these variables are set a
 
 ### Yjs Inspector
 
-The development environment includes a Yjs Inspector tool for debugging collaborative document state. When you open a post in the editor, a link to the Yjs Inspector will be logged in your browser's development console. This link opens a web interface where you can inspect the current state of the Yjs document, view document history, and debug synchronization issues.
+The development environment includes a Yjs Inspector tool for debugging collaborative document state. `npm run dev` starts it at `http://localhost:5173/`. Load a Yjs document file there to inspect its state. The inspector cannot connect to the VIP WebSocket server, because it does not support the multiplexed transport (see [System Architecture](SYSTEM_ARCHITECTURE.md), section 5.5).
 
 ## Guidelines
 
