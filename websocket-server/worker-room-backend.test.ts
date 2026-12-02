@@ -240,6 +240,31 @@ describe( 'worker room backend', () => {
 		);
 	} );
 
+	it( 'relays a save in a collection room to each client, the client that saved included', async () => {
+		const room = 'site-7/postType/post-collection';
+		const writer = await connectClient( 'client-writer', 1 );
+		const reader = await connectClient( 'client-reader', 2 );
+		const writerState = writer.subscribe( room ).getMap( 'state' );
+		const readerState = reader.subscribe( room ).getMap( 'state' );
+		// A client with history that the server must never store.
+		writerState.set( 'version', 1 );
+		const remoteSaves: unknown[] = [];
+		writerState.observe( ( event, transaction ) => {
+			if ( ! transaction.local && event.keysChanged.has( 'savedAt' ) ) {
+				remoteSaves.push( writerState.get( 'savedAt' ) );
+			}
+		} );
+
+		writerState.set( 'savedAt', 1_800_000_000_001 );
+		await waitFor( () => readerState.get( 'savedAt' ) === 1_800_000_000_001 );
+		await waitFor( () => remoteSaves.length === 1 );
+		readerState.set( 'savedAt', 1_800_000_000_002 );
+		await waitFor( () => writerState.get( 'savedAt' ) === 1_800_000_000_002 );
+
+		assert.strictEqual( readerState.get( 'version' ), undefined );
+		assert.strictEqual( docs.size, 0 );
+	} );
+
 	it( 'does not deliver room updates to a client that unsubscribed', async () => {
 		const room = roomAt( 0 );
 		const writer = await connectClient( 'client-writer', 1 );
