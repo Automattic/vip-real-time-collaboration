@@ -906,7 +906,12 @@ function handleRebuilt(
 	let problem: string | null;
 	try {
 		Y.applyUpdateV2( rebuilt, update );
-		problem = compareRebuilt( oldDoc, rebuilt, nextGeneration );
+		// Structs that wait for others the update does not have. Gutenberg
+		// refuses such a document, so every client would fail to load it.
+		problem =
+			rebuilt.store.pendingStructs || rebuilt.store.pendingDs
+				? 'invalid_update'
+				: compareRebuilt( oldDoc, rebuilt, nextGeneration );
 	} catch {
 		problem = 'invalid_update';
 	} finally {

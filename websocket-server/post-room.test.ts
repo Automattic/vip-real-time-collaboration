@@ -513,6 +513,37 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
 	} );
 
+	it( 'refuses a rebuilt document with structs that it cannot integrate', async () => {
+		const room = uniqueRoom();
+		const leader = client( room, {
+			rebuiltOverride: doc => {
+				// An item of another client whose earlier items are missing.
+				const other = new Y.Doc();
+				other.clientID = 777777;
+				for ( let index = 0; index < 6; index++ ) {
+					other.getText( 'extra' ).insert( index, 'x' );
+				}
+				const withoutStart = new Map( [ [ other.clientID, 5 ] ] );
+				return Y.mergeUpdatesV2( [
+					rebuild( doc ),
+					Y.encodeStateAsUpdateV2( other, Y.encodeStateVector( withoutStart ) ),
+				] );
+			},
+		} );
+		const other = client( room );
+		settle();
+		leader.type( 'real' );
+		leader.churn( 200 );
+		await run( 100 );
+
+		assert.deepStrictEqual(
+			records.map( record => [ record.outcome, record.reason ] ),
+			[ [ 'aborted', 'invalid_update' ] ]
+		);
+		assert.ok( ! other.received.some( message => message.kind === 'replace' ) );
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+	} );
+
 	it( 'refuses a rebuilt document with the wrong generation', async () => {
 		const room = uniqueRoom();
 		const leader = client( room, {
