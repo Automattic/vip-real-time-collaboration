@@ -52,14 +52,20 @@
  * leaves, the server sends the updates that each held connection missed and
  * `release`. Nothing reached the document that is not on the server.
  *
- * After a rotation, the room keeps the previous document for a while, in a
- * `GenerationBridge`. Edits of that generation that reach the room late, from
- * a connection that already got `replace` (for example an undo pressed just
- * before the replacement arrived) or from a client that was offline, are
- * applied to it and made again on the current document. A stale client of
- * that generation first gets the bridge's sync step 1, and gets `replace`
- * after its sync step 2. Clients that cannot rotate are closed with
- * `ROOM_DOCUMENT_REPLACED_CLOSE_CODE` in a rotated room.
+ * After a rotation, the room keeps the previous document for a while (the
+ * grace period, `bridgeMs`), in a `GenerationBridge`. Edits of that
+ * generation that reach the room late, from a connection that already got
+ * `replace` (for example an undo pressed just before the replacement arrived)
+ * or from a client that was offline, are applied to it and made again on the
+ * shadow, a copy of the rebuilt document. Each change of the shadow is applied
+ * to the current document as a Yjs update, so it merges there by Yjs rules. A
+ * stale client of that generation first gets the bridge's sync step 1, and
+ * after its sync step 2 gets `replace` with the shadow and the updates of the
+ * previous document that it did not have. Its document then has the shadow's
+ * content, so Gutenberg keeps its undo history; later edits reach it through
+ * sync. After the grace period, or once the room lost its state, a stale
+ * client gets the current document instead. Clients that cannot rotate are
+ * closed with `ROOM_DOCUMENT_REPLACED_CLOSE_CODE` in a rotated room.
  */
 
 import { docs, getYDoc, setupWSConnection } from '@y/websocket-server/utils';
@@ -98,6 +104,8 @@ function randomId(): number {
 	return randomInt( 1, 0xffffffff );
 }
 const MAX_REBUILD_ATTEMPTS = 3;
+/** Origin of the bridge's changes on the room's document. */
+const SHADOW_ORIGIN = 'vip-rtc-generation-bridge-shadow';
 // A document made for a rotation waits this long for its first connection.
 const ORPHAN_DOC_TIMEOUT = 60_000;
 // An empty room keeps its generation, document and cooldown this long. After
@@ -116,9 +124,10 @@ export interface RotationSettings {
 	/** Longest time between the first update past the threshold and the measurement. */
 	checkMaxWaitMs: number;
 	/**
-	 * Time after a rotation during which the room carries edits of the
-	 * previous generation into the current one. An empty rotated room is
-	 * kept at least this long too.
+	 * The grace period: time after a rotation during which the room carries
+	 * edits of the previous generation into the current one, and a tab of
+	 * that generation that comes back keeps its undo history. An empty
+	 * rotated room is kept at least this long too.
 	 */
 	bridgeMs: number;
 }
@@ -209,6 +218,8 @@ interface PostConnection {
 	bridgeBacklogBytes: number;
 	/** A late update of this retired connection could not be carried over. */
 	lateUpdateDropped: boolean;
+	/** The state vector of a bridging client's document, from its sync step 1. */
+	stateVector: Uint8Array | null;
 }
 
 interface Rotation {
@@ -259,6 +270,22 @@ interface PostRoom {
 	/** The previous generation, while the room carries its late edits over. */
 	bridge: GenerationBridge | null;
 	bridgeTimer: ReturnType< typeof setTimeout > | null;
+	/**
+	 * The bridge's target: the rebuilt document as it was at the rotation,
+	 * with every edit that the bridge carried over since. Each of its changes
+	 * is applied to the room's document. It has the same content as the
+	 * bridge's copy of the previous document, so a stale client of that
+	 * generation can get it with the updates that it missed, and keep its
+	 * undo history. See `sendReplacement`.
+	 */
+	shadow: Y.Doc | null;
+	/**
+	 * The shadow has the content of the bridge's copy of the previous
+	 * document. False after an edit that the bridge could not carry over.
+	 */
+	shadowInStep: boolean;
+	/** A change of the shadow did not reach the room's document. The bridge stops. */
+	shadowForwardFailed: boolean;
 	/**
 	 * The document of an empty rotated room. y-websocket-server drops a
 	 * document when its last connection leaves, and a rotated document exists
@@ -314,6 +341,9 @@ function getRoom( name: string ): PostRoom {
 			skipLogged: false,
 			bridge: null,
 			bridgeTimer: null,
+			shadow: null,
+			shadowInStep: false,
+			shadowForwardFailed: false,
 			snapshot: null,
 		};
 		rooms.set( name, room );
@@ -361,6 +391,16 @@ export function getPostRoomDoc( name: string ): Y.Doc | undefined {
 	return room ? docs.get( docName( room ) ) : undefined;
 }
 
+/** The bridge's documents of a post room, for tests. */
+export function getPostRoomBridgeForTests(
+	name: string
+): { oldDoc: Y.Doc; shadow: Y.Doc; inStep: boolean } | null {
+	const room = rooms.get( name );
+	return room?.bridge && room.shadow
+		? { oldDoc: room.bridge.oldDoc, shadow: room.shadow, inStep: room.shadowInStep }
+		: null;
+}
+
 function sendPayload( room: PostRoom, connection: PostConnection, payload: Uint8Array ): void {
 	connection.handlers.send( encodeFrame( room.name, payload ) );
 }
@@ -378,7 +418,22 @@ function isSyncContent( payload: Uint8Array ): boolean {
 	return payload[ 0 ] === 0 && ( payload[ 1 ] === 1 || payload[ 1 ] === 2 );
 }
 
+const SYNC_STEP_1 = 0;
 const SYNC_STEP_2 = 1;
+
+/** The state vector of a sync step 1, or null when it is not a valid one. */
+function readStateVector( payload: Uint8Array ): Uint8Array | null {
+	try {
+		const decoder = decoding.createDecoder( payload );
+		decoding.readVarUint( decoder );
+		decoding.readVarUint( decoder );
+		const stateVector = decoding.readVarUint8Array( decoder );
+		Y.decodeStateVector( stateVector );
+		return stateVector;
+	} catch {
+		return null;
+	}
+}
 
 function encodeSyncStep1( stateVector: Uint8Array ): Uint8Array {
 	const encoder = encoding.createEncoder();
@@ -542,6 +597,9 @@ function dropBridge( room: PostRoom ): void {
 	}
 	room.bridge?.destroy();
 	room.bridge = null;
+	room.shadow?.destroy();
+	room.shadow = null;
+	room.shadowInStep = false;
 }
 
 /** Place a connection after its generation is known or changed. */
@@ -677,17 +735,54 @@ function holdStaleClient( room: PostRoom, connection: PostConnection ): void {
 	sendRotation( room, connection, { kind: 'hold', rotationId: 0 } );
 }
 
-/** Send the room's document to a stale client. */
+/**
+ * Send the room's document to a stale client.
+ *
+ * A client of the bridge's generation, whose edits the bridge just carried
+ * over, gets the shadow instead, with the updates of the previous document
+ * that it did not have as `missed`. With them, its document has the shadow's
+ * content, so Gutenberg moves its undo history as for a held client. Its new
+ * connection then gets the rest of the room's document through sync.
+ * Otherwise the client gets the room's document, and keeps its history only
+ * when Gutenberg can catch its document up.
+ */
 function sendReplacement( room: PostRoom, connection: PostConnection ): void {
 	connection.state = 'retired';
+	const withHistory = shadowReplacement( room, connection );
+	connection.stateVector = null;
 	sendRotation( room, connection, {
 		kind: 'replace',
 		rotationId: 0,
 		generation: room.generation as number,
-		update: Y.encodeStateAsUpdateV2( currentDoc( room ) ),
-		missed: null,
+		update: withHistory?.update ?? Y.encodeStateAsUpdateV2( currentDoc( room ) ),
+		missed: withHistory?.missed ?? null,
 	} );
-	log( 'info', 'stale_client_replaced', { room: room.name, generation: room.generation } );
+	log( 'info', 'stale_client_replaced', {
+		room: room.name,
+		generation: room.generation,
+		with_history: withHistory !== null,
+	} );
+}
+
+/** The shadow and the updates that a bridged client missed, or null. See `sendReplacement`. */
+function shadowReplacement(
+	room: PostRoom,
+	connection: PostConnection
+): { update: Uint8Array; missed: Uint8Array } | null {
+	if ( ! room.bridge || ! room.shadow || ! room.shadowInStep || ! canBridge( room, connection ) ) {
+		return null;
+	}
+	const update = Y.encodeStateAsUpdateV2( room.shadow );
+	// Without the client's state vector, the client gets the whole previous
+	// document, and Yjs skips what it has.
+	const missed = Y.encodeStateAsUpdate( room.bridge.oldDoc, connection.stateVector ?? undefined );
+	if (
+		update.byteLength > MAX_ROTATION_UPDATE_BYTES ||
+		missed.byteLength > MAX_ROTATION_UPDATE_BYTES
+	) {
+		return null;
+	}
+	return { update, missed };
 }
 
 /**
@@ -730,9 +825,18 @@ function bridgeSyncMessage(
 			room: room.name,
 			reason: expected ? error.message : 'unexpected_error',
 		} );
-		if ( ! expected ) {
+		if ( expected ) {
+			// The bridge's copy of the previous document may have the edit,
+			// which the shadow does not.
+			room.shadowInStep = false;
+		} else {
 			dropBridge( room );
 		}
+		return false;
+	}
+	if ( room.shadowForwardFailed ) {
+		log( 'warn', 'doc_rotation_bridge_failed', { room: room.name, reason: 'forward_failed' } );
+		dropBridge( room );
 		return false;
 	}
 	noteGrowth( room, bytes );
@@ -741,6 +845,16 @@ function bridgeSyncMessage(
 
 /** A sync message of a connection that is bridging or retired. */
 function receiveBridged( room: PostRoom, connection: PostConnection, payload: Uint8Array ): void {
+	if ( payload[ 1 ] === SYNC_STEP_1 ) {
+		if ( connection.state === 'bridging' ) {
+			// What the client has, so that it gets only what it lacks.
+			connection.stateVector = readStateVector( payload );
+		}
+		return;
+	}
+	if ( ! isSyncContent( payload ) ) {
+		return;
+	}
 	if ( connection.state === 'retired' ) {
 		// Edits that left the client before it got `replace`, such as an undo.
 		if ( ! bridgeSyncMessage( room, connection, payload ) && ! connection.lateUpdateDropped ) {
@@ -1059,7 +1173,7 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	room.identityFixed = true;
 	const doc = currentDoc( room );
 	Y.applyUpdateV2( doc, replacement );
-	startBridge( room, previousDoc, doc, previousGeneration, previousGenerationId );
+	startBridge( room, previousDoc, replacement, previousGeneration, previousGenerationId );
 	const name = docName( room );
 	setTimeout( () => {
 		const orphan = docs.get( name );
@@ -1104,10 +1218,15 @@ function missedUpdates(
 	return Y.encodeStateAsUpdate( doc, Y.encodeStateVector( connection.holdSnapshot.sv ) );
 }
 
+/**
+ * Keep the previous generation for `bridgeMs`. The bridge makes the edits of
+ * that generation on the shadow, a copy of the rebuilt document, and each of
+ * the shadow's changes is applied to the room's document as a Yjs update.
+ */
 function startBridge(
 	room: PostRoom,
 	previousDoc: Y.Doc,
-	doc: Y.Doc,
+	replacement: Uint8Array,
 	generation: number,
 	generationId: number
 ): void {
@@ -1115,9 +1234,12 @@ function startBridge(
 	if ( rotationSettings.bridgeMs === 0 ) {
 		return;
 	}
+	const shadow = new Y.Doc();
+	Y.applyUpdateV2( shadow, replacement );
 	try {
-		room.bridge = new GenerationBridge( previousDoc, doc, generation, generationId );
+		room.bridge = new GenerationBridge( previousDoc, shadow, generation, generationId );
 	} catch ( error ) {
+		shadow.destroy();
 		// Stale clients then keep their unsynced edits by reloading.
 		log( 'warn', 'doc_rotation_bridge_unavailable', {
 			room: room.name,
@@ -1125,8 +1247,40 @@ function startBridge(
 		} );
 		return;
 	}
+	room.shadow = shadow;
+	room.shadowInStep = true;
+	room.shadowForwardFailed = false;
+	shadow.on( 'update', ( update: Uint8Array ) => forwardShadowUpdate( room, shadow, update ) );
+	log( 'info', 'doc_rotation_bridge_started', {
+		room: room.name,
+		bridge_seconds: rotationSettings.bridgeMs / 1000,
+		old_doc_bytes: Y.encodeStateAsUpdateV2( room.bridge.oldDoc ).byteLength,
+		shadow_bytes: replacement.byteLength,
+	} );
 	room.bridgeTimer = setTimeout( () => dropBridge( room ), rotationSettings.bridgeMs );
 	room.bridgeTimer.unref?.();
+}
+
+/**
+ * Apply a change that the bridge made on the shadow to the room's document,
+ * which has every item of the shadow. The bridge refuses an edit that would
+ * change the generation keys before it reaches the shadow, so this check only
+ * keeps the room's document safe if that ever changes.
+ */
+function forwardShadowUpdate( room: PostRoom, shadow: Y.Doc, update: Uint8Array ): void {
+	if ( room.shadow !== shadow || room.shadowForwardFailed ) {
+		return;
+	}
+	const doc = currentDoc( room );
+	const hadPending = doc.store.pendingStructs !== null || doc.store.pendingDs !== null;
+	if ( changesGenerationState( doc, encodeSyncUpdate( update ) ) ) {
+		room.shadowForwardFailed = true;
+		return;
+	}
+	Y.applyUpdate( doc, update, SHADOW_ORIGIN );
+	if ( ! hadPending && ( doc.store.pendingStructs !== null || doc.store.pendingDs !== null ) ) {
+		room.shadowForwardFailed = true;
+	}
 }
 
 function abortRotation( room: PostRoom, reason: string ): void {
@@ -1443,7 +1597,7 @@ function receive( room: PostRoom, connection: PostConnection, payload: Uint8Arra
 	}
 	if (
 		( connection.state === 'bridging' || connection.state === 'retired' ) &&
-		isSyncContent( payload )
+		payload[ 0 ] === 0
 	) {
 		receiveBridged( room, connection, payload );
 		return;
@@ -1496,6 +1650,7 @@ export function createPostRoomConnection(
 		bridgeBacklog: [],
 		bridgeBacklogBytes: 0,
 		lateUpdateDropped: false,
+		stateVector: null,
 	};
 	room.connections.add( connection );
 

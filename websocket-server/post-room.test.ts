@@ -10,9 +10,11 @@ import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 
+import { GenerationBridge } from './generation-bridge';
 import { NoopPersistenceProvider } from './noop-persistence-provider';
 import {
 	deleteAllPostRoomsForTests,
+	getPostRoomBridgeForTests,
 	getPostRoomDoc,
 	getPostRoomGeneration,
 	rotationSettings,
@@ -1352,6 +1354,259 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( tab.received.length, received );
 		assert.strictEqual( tab.text(), 'Hello from A' );
 		assert.strictEqual( other.text(), 'Hello from C' );
+	} );
+
+	describe( 'a tab that comes back after a rotation it missed', () => {
+		type Replace = Extract< ServerRotationMessage, { kind: 'replace' } >;
+		const replaceOf = ( each: Client ) =>
+			each.received.find( ( message ): message is Replace => message.kind === 'replace' );
+		const copyOf = ( doc: Y.Doc ): Y.Doc => {
+			const copy = new Y.Doc();
+			Y.applyUpdate( copy, Y.encodeStateAsUpdate( doc ) );
+			return copy;
+		};
+		const textOf = ( doc: Y.Doc, key: string ) =>
+			( doc.getMap( 'document' ).get( key ) as Y.Text | undefined )?.toJSON();
+		const recordOf = ( doc: Y.Doc ) => doc.getMap( 'document' ).toJSON();
+		const count = ( text: string, part: string ) => text.split( part ).length - 1;
+
+		it( 'gets the updates it missed and a replacement with the same content, so its history can move', async () => {
+			const room = uniqueRoom();
+			const first = client( room );
+			first.type( 'Hello world' );
+			first.doc.getMap( 'document' ).set( 'title', 'Draft' );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			const otherDoc = copyOf( first.doc );
+			// The typist edits offline.
+			( typistDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' offline' );
+			typistDoc.getMap( 'document' ).set( 'subtitle', 'Mine' );
+			// The others edit before the rotation: an insert, a deletion and a new value.
+			const content = first.doc.getMap( 'document' ).get( 'content' ) as Y.Text;
+			first.doc.transact( () => {
+				content.insert( 0, 'Big ' );
+				content.delete( content.length - 5, 5 );
+				first.doc.getMap( 'document' ).set( 'title', 'Final' );
+			} );
+			first.churn( 200 );
+			await run( 100 );
+			assert.strictEqual( getPostRoomGeneration( room ), 1 );
+			// And after it.
+			first.type( '!' );
+			settle();
+			// Another stale tab comes back first, so the bridge carried its edit too.
+			( otherDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 0, 'Other ' );
+			const other = client( room, { unsyncedEdits: true }, otherDoc );
+			settle();
+			assert.ok( replaceOf( other )?.missed );
+
+			const typistBefore = Y.encodeStateAsUpdate( typistDoc );
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			const replace = replaceOf( typist );
+			assert.ok( replace?.missed, 'The typist gets the updates it missed' );
+			// Only what it did not have, after its sync step 1.
+			const bridge = getPostRoomBridgeForTests( room );
+			assert.ok( bridge );
+			assert.ok( replace.missed.byteLength < Y.encodeStateAsUpdate( bridge.oldDoc ).byteLength );
+			// What Gutenberg does: the missed updates on its document, which
+			// then has the replacement's content.
+			const caughtUp = new Y.Doc();
+			Y.applyUpdate( caughtUp, typistBefore );
+			Y.applyUpdate( caughtUp, replace.missed );
+			const replacement = new Y.Doc();
+			Y.applyUpdateV2( replacement, replace.update );
+			assert.deepStrictEqual( recordOf( replacement ), recordOf( caughtUp ) );
+			assert.strictEqual( generationOf( replacement ), 1 );
+			// The replacement has no edit made after the rotation. Sync brings it.
+			assert.strictEqual( count( textOf( replacement, 'content' ) ?? '', '!' ), 0 );
+
+			const roomDoc = getPostRoomDoc( room ) as Y.Doc;
+			for ( const each of [ first, other, typist ] ) {
+				assert.deepStrictEqual( recordOf( each.doc ), recordOf( roomDoc ) );
+			}
+			const text = first.text();
+			for ( const part of [ 'Big ', ' offline', 'Other ', '!' ] ) {
+				assert.strictEqual( count( text, part ), 1, `${ part } once in ${ text }` );
+			}
+			assert.strictEqual( count( text, 'world' ), 0 );
+			assert.strictEqual( roomDoc.getMap( 'document' ).get( 'title' ), 'Final' );
+			assert.strictEqual( roomDoc.getMap( 'document' ).get( 'subtitle' ), 'Mine' );
+		} );
+
+		it( 'merges a carried-over edit by Yjs rules, next to the edits made after the rotation', async () => {
+			const room = uniqueRoom();
+			const first = client( room );
+			first.type( 'Hello world' );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			( typistDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, 'A' );
+			first.churn( 200 );
+			await run( 100 );
+			// Someone types at the same place after the rotation, with a lower
+			// client ID than the bridge's. The new document has no items of
+			// this tab yet, so it can take another ID.
+			first.doc.clientID = 1;
+			( first.doc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, 'B' );
+			settle();
+
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			// Both inserts follow the same item, and Yjs puts the one with the
+			// lower client ID first. The bridge used to insert right after the
+			// same text on the room's document, which gave 'HelloAB world'.
+			assert.strictEqual( first.text(), 'HelloBA world' );
+			assert.strictEqual( typist.text(), 'HelloBA world' );
+		} );
+
+		it( 'drops an edit inside a value that someone deleted after the rotation', async () => {
+			const room = uniqueRoom();
+			const first = client( room );
+			first.type( 'Hello' );
+			first.doc.getMap( 'document' ).set( 'note', new Y.Text( 'Note' ) );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			( typistDoc.getMap( 'document' ).get( 'note' ) as Y.Text ).insert( 4, ' offline' );
+			( typistDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' kept' );
+			first.churn( 200 );
+			await run( 100 );
+			first.doc.getMap( 'document' ).delete( 'note' );
+			settle();
+
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			assert.ok( replaceOf( typist )?.missed );
+			const roomDoc = getPostRoomDoc( room ) as Y.Doc;
+			assert.strictEqual( roomDoc.getMap( 'document' ).has( 'note' ), false );
+			assert.strictEqual( typist.doc.getMap( 'document' ).has( 'note' ), false );
+			assert.strictEqual( first.text(), 'Hello kept' );
+			assert.strictEqual( typist.text(), 'Hello kept' );
+			assert.strictEqual( roomDoc.store.pendingStructs, null );
+		} );
+
+		it( 'gets the current document without history once the bridge could not carry an edit', async () => {
+			const room = uniqueRoom();
+			const first = client( room );
+			const second = client( room );
+			first.type( 'Hello' );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			( typistDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' offline' );
+			first.churn( 200 );
+			second.delayReplace = true;
+			await run( 100 );
+			assert.strictEqual( getPostRoomGeneration( room ), 1 );
+			assert.strictEqual( getPostRoomBridgeForTests( room )?.inStep, true );
+			// A late edit that the bridge cannot carry: formatting.
+			second.holding = false;
+			( second.doc.getMap( 'document' ).get( 'content' ) as Y.Text ).format( 0, 2, {
+				bold: true,
+			} );
+			assert.strictEqual( getPostRoomBridgeForTests( room )?.inStep, false );
+			second.delayReplace = false;
+			settle();
+
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			const replace = replaceOf( typist );
+			assert.ok( replace );
+			assert.strictEqual( replace.missed, null );
+			assert.strictEqual( typist.text(), 'Hello offline' );
+			assert.strictEqual( first.text(), 'Hello offline' );
+		} );
+
+		it( 'refuses a carried-over edit that changes the generation keys', async () => {
+			const room = uniqueRoom();
+			const first = client( room );
+			first.type( 'Hello' );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			typistDoc.getMap( 'state' ).set( 'generationId', 7 );
+			first.churn( 200 );
+			await run( 100 );
+			const roomDoc = getPostRoomDoc( room ) as Y.Doc;
+			const generationId = generationIdOf( roomDoc );
+			const shadowBefore = Y.encodeStateVector(
+				getPostRoomBridgeForTests( room )?.shadow as Y.Doc
+			);
+
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			assert.strictEqual( typist.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+			assert.strictEqual( generationIdOf( roomDoc ), generationId );
+			assert.deepStrictEqual(
+				Y.encodeStateVector( getPostRoomBridgeForTests( room )?.shadow as Y.Doc ),
+				shadowBefore
+			);
+		} );
+
+		it( 'does not let a change of the shadow write the generation keys of the room document', async context => {
+			const room = uniqueRoom();
+			const first = client( room );
+			first.type( 'Hello' );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			( typistDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' offline' );
+			first.churn( 200 );
+			await run( 100 );
+			const roomDoc = getPostRoomDoc( room ) as Y.Doc;
+			const generationId = generationIdOf( roomDoc );
+			// A bridge that would write them, which today's bridge refuses earlier.
+			const shadow = getPostRoomBridgeForTests( room )?.shadow as Y.Doc;
+			const apply = mock.method( GenerationBridge.prototype, 'apply', () =>
+				shadow.getMap( 'state' ).set( 'generationId', 7 )
+			);
+			context.after( () => apply.mock.restore() );
+
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			assert.strictEqual( generationIdOf( roomDoc ), generationId );
+			assert.strictEqual( typist.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+			assert.strictEqual( getPostRoomBridgeForTests( room ), null );
+			assert.strictEqual( shadow.isDestroyed, true );
+		} );
+
+		it( 'releases the bridge documents when the window ends, at the next rotation and when the room closes', async () => {
+			const bridgeOf = ( room: string ) => {
+				const bridge = getPostRoomBridgeForTests( room );
+				assert.ok( bridge );
+				return bridge;
+			};
+			// The window ends.
+			rotationSettings.bridgeMs = 100;
+			const ending = uniqueRoom();
+			const first = client( ending );
+			first.type( 'Hello' );
+			first.churn( 200 );
+			await run( 50 );
+			const ended = bridgeOf( ending );
+			await run( 100 );
+			assert.strictEqual( getPostRoomBridgeForTests( ending ), null );
+			assert.ok( ended.oldDoc.isDestroyed && ended.shadow.isDestroyed );
+
+			// The room rotates again.
+			rotationSettings.bridgeMs = defaults.bridgeMs;
+			const rotating = uniqueRoom();
+			const second = client( rotating );
+			second.type( 'Hello' );
+			second.churn( 200 );
+			await run( 50 );
+			const previous = bridgeOf( rotating );
+			second.churn( 200 );
+			await run( 50 );
+			second.churn( 600 );
+			await run( 100 );
+			assert.strictEqual( getPostRoomGeneration( rotating ), 2 );
+			assert.notStrictEqual( bridgeOf( rotating ).shadow, previous.shadow );
+			assert.ok( previous.oldDoc.isDestroyed && previous.shadow.isDestroyed );
+
+			// The room closes.
+			const current = bridgeOf( rotating );
+			second.disconnect();
+			clients.delete( second );
+			deleteAllPostRoomsForTests();
+			assert.ok( current.oldDoc.isDestroyed && current.shadow.isDestroyed );
+		} );
 	} );
 
 	it( 'waits for the cooldown after a failed attempt', async () => {
