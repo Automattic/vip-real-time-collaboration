@@ -998,6 +998,194 @@ test.describe( 'Document rotation', () => {
 		await expectNoDisconnectNotice( b );
 	} );
 
+	/** The content of each block, in order. */
+	const blocksOf = ( tab: Tab ): Promise< string[] > =>
+		tab.page.evaluate( () =>
+			( window as any ).wp.data
+				.select( 'core/block-editor' )
+				.getBlocks()
+				.map( ( block: any ) => String( block.attributes.content ?? '' ) )
+		);
+
+	/** Undo or redo through the editor store: a connection notice can cover the canvas. */
+	const moveHistory = ( tab: Tab, step: 'undo' | 'redo', times: number ): Promise< void > =>
+		tab.page.evaluate(
+			async ( { direction, total } ) => {
+				const { dispatch } = ( window as any ).wp.data;
+				for ( let index = 0; index < total; index++ ) {
+					dispatch( 'core/editor' )[ direction ]();
+					await new Promise( resolve => setTimeout( resolve, 50 ) );
+				}
+			},
+			{ direction: step, total: times }
+		);
+
+	/**
+	 * B types, goes offline and edits there, while C adds, deletes and moves
+	 * blocks and edits text before and after a rotation that B misses.
+	 */
+	async function missRotationWithBlockChanges(
+		browser: Browser,
+		page: Page
+	): Promise< [ Tab, Tab, Tab ] > {
+		const [ a, b, c ] = await openThree( browser, page );
+		await appendParagraphs( a, [ 'Delta paragraph.', 'Epsilon paragraph.' ] );
+		await typeTokens( b, 'Beta paragraph.', 'bw', 20 );
+		await expectSameContent( [ a, b, c ] );
+
+		b.tap.blocked = true;
+		await cutConnection( b );
+		await expectPresence( a, 2 );
+		// B edits offline.
+		await b.page.evaluate( () => {
+			const { select, dispatch } = ( window as any ).wp.data;
+			const beta = select( 'core/block-editor' )
+				.getBlocks()
+				.find( ( block: any ) => String( block.attributes.content ).startsWith( 'Beta' ) );
+			dispatch( 'core/block-editor' ).updateBlockAttributes( beta.clientId, {
+				content: `${ beta.attributes.content } B offline`,
+			} );
+		} );
+
+		// C adds, deletes and moves blocks before the rotation, and after it.
+		const changeBlocks = ( phase: string ) =>
+			c.page.evaluate( name => {
+				const { select, dispatch } = ( window as any ).wp.data;
+				const { createBlock } = ( window as any ).wp.blocks;
+				const editor = dispatch( 'core/block-editor' );
+				const find = ( start: string ) =>
+					select( 'core/block-editor' )
+						.getBlocks()
+						.find( ( block: any ) => String( block.attributes.content ).startsWith( start ) );
+				if ( name === 'before' ) {
+					editor.insertBlocks(
+						[ createBlock( 'core/paragraph', { content: 'C added block.' } ) ],
+						1,
+						undefined,
+						false
+					);
+					editor.removeBlock( find( 'Delta' ).clientId, false );
+					// Below B's paragraph: a block moved above a paragraph that a
+					// tab edits offline loses that edit, with or without a
+					// rotation (Gutenberg's block merge).
+					editor.moveBlockToPosition( find( 'Epsilon' ).clientId, '', '', 3 );
+				} else {
+					editor.updateBlockAttributes( find( 'Gamma' ).clientId, {
+						content: 'Gamma paragraph. C edit',
+					} );
+					editor.insertBlocks(
+						[ createBlock( 'core/paragraph', { content: 'C later block.' } ) ],
+						0,
+						undefined,
+						false
+					);
+				}
+			}, phase );
+		await changeBlocks( 'before' );
+		await expectSameContent( [ a, c ] );
+		await churn( a, 0, 400 );
+		await Promise.all( [ a, c ].map( tab => waitForEvent( tab, 'in', 'replace' ) ) );
+		await changeBlocks( 'after' );
+		await expectSameContent( [ a, c ] );
+		return [ a, b, c ];
+	}
+
+	test( 'keeps the whole undo history of a tab that comes back after others changed blocks', async ( {
+		browser,
+		page,
+	} ) => {
+		const [ a, b, c ] = await missRotationWithBlockChanges( browser, page );
+		b.tap.blocked = false;
+		await waitForEvent( b, 'in', 'replace', 60_000 );
+		const content = await expectSameContent( [ a, b, c ] );
+		expectEachTokenOnce( content, 'bw', 20 );
+		for ( const part of [ 'B offline', 'C added block.', 'C later block.', 'C edit' ] ) {
+			expect( occurrences( content, part ), part ).toBe( 1 );
+		}
+		expect( occurrences( content, 'Delta paragraph.' ) ).toBe( 0 );
+		const blocks = await blocksOf( a );
+		expect( blocks.map( text => text.slice( 0, 7 ) ) ).toEqual( [
+			'C later',
+			'Churned',
+			'C added',
+			'Beta pa',
+			'Epsilon',
+			'Gamma p',
+		] );
+		const others = ( list: string[] ) => list.filter( text => ! text.startsWith( 'Beta' ) );
+		const betaOf = ( list: string[] ) => list.find( text => text.startsWith( 'Beta' ) ) ?? '';
+		const typed = betaOf( blocks ).replace( ' B offline', '' );
+
+		// B undoes its offline edit and some typing, then redoes all of it.
+		// Only its own paragraph changes.
+		await moveHistory( b, 'undo', 6 );
+		const undone = await expectSameContent( [ a, b, c ] );
+		expect( occurrences( undone, 'B offline' ) ).toBe( 0 );
+		// Levels from before B went offline are undone too.
+		const undoneBeta = betaOf( await blocksOf( a ) );
+		expect(
+			typed.startsWith( undoneBeta ) && undoneBeta.length < typed.length,
+			`${ typed } -> ${ undoneBeta }`
+		).toBe( true );
+		expect( undoneBeta.startsWith( 'Beta paragraph.' ) ).toBe( true );
+		expect( others( await blocksOf( a ) ) ).toEqual( others( blocks ) );
+
+		await moveHistory( b, 'redo', 6 );
+		expect( await expectSameContent( [ a, b, c ] ) ).toBe( content );
+		expect( count( b.tap, 'in', 'replace' ) ).toBe( 1 );
+		await expectNoDisconnectNotice( b );
+	} );
+
+	test( 'asks a tab that comes back after the grace period to reload, keeping its content', async ( {
+		browser,
+		page,
+	} ) => {
+		const graceSeconds = Number( process.env.ROTATION_BRIDGE_SECONDS );
+		test.skip(
+			! ( graceSeconds > 0 && graceSeconds <= 60 ),
+			'Set ROTATION_BRIDGE_SECONDS to the server’s VIP_RTC_WS_ROTATION_BRIDGE_SECONDS, at most 60.'
+		);
+		const [ a, b, c ] = await missRotationWithBlockChanges( browser, page );
+		await b.page.waitForTimeout( ( graceSeconds + 2 ) * 1000 );
+		await expectFallback( a, b, c );
+	} );
+
+	test( 'asks a tab that comes back after a server restart in the grace period to reload, keeping its content', async ( {
+		browser,
+		page,
+	} ) => {
+		test.skip( ! WS_RESTART_COMMAND, 'Set WS_RESTART_COMMAND to restart the WebSocket server.' );
+		const [ a, b, c ] = await missRotationWithBlockChanges( browser, page );
+		const welcomes = count( a.tap, 'in', 'welcome' );
+		await run( WS_RESTART_COMMAND as string );
+		await expect
+			.poll( () => count( a.tap, 'in', 'welcome' ), { timeout: ROTATION_WAIT_MS } )
+			.toBeGreaterThan( welcomes );
+		await expectFallback( a, b, c );
+	} );
+
+	/**
+	 * B comes back when the room no longer has the previous document. Its
+	 * offline edit is not in the room, so it keeps it and asks to reload, and
+	 * the others' content stays as it was.
+	 */
+	async function expectFallback( a: Tab, b: Tab, c: Tab ): Promise< void > {
+		const before = await expectSameContent( [ a, c ] );
+		b.tap.blocked = false;
+		await expect( b.page.getByText( /refresh the page/i ) ).toBeVisible( { timeout: 60_000 } );
+		const kept = await contentOf( b );
+		expect( occurrences( kept, 'B offline' ) ).toBe( 1 );
+		expectEachTokenOnce( kept, 'bw', 20 );
+		expect( count( b.tap, 'in', 'replace' ) ).toBe( 0 );
+		await a.page.waitForTimeout( 1000 );
+		expect( await expectSameContent( [ a, c ] ) ).toBe( before );
+		expect( occurrences( before, 'B offline' ) ).toBe( 0 );
+		for ( const part of [ 'C added block.', 'C later block.', 'C edit' ] ) {
+			expect( occurrences( before, part ), part ).toBe( 1 );
+		}
+		await expectNoDisconnectNotice( a );
+	}
+
 	test( 'keeps an undo pressed while the new document is on its way', async ( {
 		browser,
 		page,
