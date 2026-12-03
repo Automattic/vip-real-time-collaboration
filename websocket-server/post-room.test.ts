@@ -1,5 +1,6 @@
 import './test-env';
 
+import { setPersistence } from '@y/websocket-server/utils';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
@@ -9,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 
+import { NoopPersistenceProvider } from './noop-persistence-provider';
 import {
 	deleteAllPostRoomsForTests,
 	getPostRoomDoc,
@@ -197,6 +199,14 @@ class Client {
 	public text(): string {
 		const content: unknown = this.doc.getMap( 'document' ).get( 'content' );
 		return content instanceof Y.Text ? content.toJSON() : '';
+	}
+
+	/** Whether a rotation message of this kind waits in the inbox. */
+	public inboxHas( kind: ServerRotationMessage[ 'kind' ] ): boolean {
+		return this.inbox.some(
+			payload =>
+				isRotationPayload( payload ) && decodeServerRotationMessage( payload ).kind === kind
+		);
 	}
 
 	/** Handle the messages that the server sent. Returns whether there were any. */
@@ -542,8 +552,8 @@ describe( 'post room document rotation', () => {
 			Uint8Array.of( 20, 0, 2, 1 ),
 			// Trailing bytes.
 			Uint8Array.of( 20, 1, 5, 0 ),
-			// Rotation ID 0.
-			Uint8Array.of( 20, 1, 0 ),
+			// Rotation ID 0 for a rebuilt document.
+			Uint8Array.of( 20, 2, 0, 1, 1 ),
 			// Truncated update.
 			Uint8Array.of( 20, 2, 1, 10, 1, 2 ),
 		] ) {
@@ -590,7 +600,7 @@ describe( 'post room document rotation', () => {
 		settle();
 		assert.deepStrictEqual(
 			stale.received.map( message => message.kind ),
-			[ 'replace' ]
+			[ 'hold', 'replace' ]
 		);
 		assert.strictEqual( generationOf( stale.doc ), 1 );
 		assert.strictEqual( stale.text(), 'Hello' );
@@ -637,12 +647,93 @@ describe( 'post room document rotation', () => {
 		settle();
 		assert.deepStrictEqual(
 			returning.received.map( message => message.kind ),
-			[ 'replace' ]
+			[ 'hold', 'replace' ]
 		);
 		assert.strictEqual( returning.closedByServer, false );
 		assert.strictEqual( first.text(), 'Hello offline world!' );
 		assert.strictEqual( returning.text(), 'Hello offline world!' );
 		assert.strictEqual( generationOf( returning.doc ), 1 );
+	} );
+
+	it( 'holds a stale client before it reads its edits, and the client keeps what it types meanwhile', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		settle();
+		const offlineDoc = new Y.Doc();
+		Y.applyUpdate( offlineDoc, Y.encodeStateAsUpdate( first.doc ) );
+		( offlineDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' offline' );
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		const rotations = records.length;
+
+		const returning = client( room, { unsyncedEdits: true }, offlineDoc );
+		// The client answers the hold, which the room ignores, and the
+		// request for its edits. The replacement is on its way when it
+		// types.
+		returning.delayReplace = true;
+		settle();
+		assert.deepStrictEqual(
+			returning.received.map( message => message.kind ),
+			[ 'hold' ]
+		);
+		returning.type( ' typed' );
+		settle();
+		// The edit did not leave the client, so it is not in the room's
+		// document yet.
+		assert.strictEqual( first.text(), 'Hello offline' );
+
+		returning.delayReplace = false;
+		settle();
+		assert.deepStrictEqual(
+			returning.received.map( message => message.kind ),
+			[ 'hold', 'replace' ]
+		);
+		assert.strictEqual( returning.closedByServer, false );
+		assert.strictEqual( first.text(), 'Hello offline typed' );
+		assert.strictEqual( returning.text(), 'Hello offline typed' );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		assert.strictEqual( records.length, rotations );
+	} );
+
+	it( 'holds a stale client without unsynced edits before it sends the current document', async () => {
+		rotationSettings.bridgeMs = 0;
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		settle();
+		const staleDoc = new Y.Doc();
+		Y.applyUpdate( staleDoc, Y.encodeStateAsUpdate( first.doc ) );
+		first.churn( 200 );
+		await run( 100 );
+
+		const stale = client( room, {}, staleDoc );
+		settle();
+		assert.deepStrictEqual(
+			stale.received.map( message => message.kind ),
+			[ 'hold', 'replace' ]
+		);
+		assert.strictEqual( stale.text(), 'Hello' );
+	} );
+
+	it( 'closes a stale client that never sends its edits, so that it subscribes again', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		settle();
+		const offlineDoc = new Y.Doc();
+		Y.applyUpdate( offlineDoc, Y.encodeStateAsUpdate( first.doc ) );
+		first.churn( 200 );
+		await run( 100 );
+
+		// A frozen tab: it reads nothing that the server sends.
+		const frozen = new Client( room, { unsyncedEdits: true }, offlineDoc );
+		await run( rotationSettings.timeoutMs + 50 );
+		assert.strictEqual( frozen.closedByServer, true );
+		assert.notStrictEqual( frozen.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+		assert.strictEqual( first.text(), 'Hello' );
+		frozen.disconnect();
 	} );
 
 	it( 'keeps an edit that left a client after the server sent it the new document', async () => {
@@ -693,6 +784,71 @@ describe( 'post room document rotation', () => {
 		settle();
 		assert.strictEqual( withoutEdits.closedByServer, false );
 		assert.strictEqual( withoutEdits.text(), 'Hello' );
+	} );
+
+	it( 'sends a held client the updates it missed with the new document', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		settle();
+		// The server sends `hold`, and the leader types before it reads it.
+		await wait( 50 );
+		assert.ok( first.inboxHas( 'hold' ) );
+		first.type( ' world' );
+		await run( 100 );
+
+		const replaceOf = ( each: Client ) =>
+			each.received.find( message => message.kind === 'replace' ) as Extract<
+				ServerRotationMessage,
+				{ kind: 'replace' }
+			>;
+		// The leader got every update.
+		assert.strictEqual( replaceOf( first ).missed, null );
+		const missed = replaceOf( second ).missed;
+		assert.ok( missed );
+		const missedText = Y.decodeUpdate( missed )
+			.structs.flatMap(
+				struct => ( ( struct as Y.Item ).content?.getContent?.() ?? [] ) as unknown[]
+			)
+			.join( '' );
+		assert.strictEqual( missedText, ' world' );
+		assert.strictEqual( second.text(), 'Hello world' );
+	} );
+
+	it( 'lets the previous document be collected after a rotation', async context => {
+		// As the server and the room workers do: y-websocket-server then
+		// deletes a document when its last connection leaves.
+		setPersistence( new NoopPersistenceProvider() );
+		context.after( () => setPersistence( null ) );
+		rotationSettings.bridgeMs = 50;
+		const room = uniqueRoom();
+		const first = client( room );
+		client( room );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		settle();
+		// The root TypeScript config targets ES6, which has no WeakRef type.
+		const { WeakRef: Ref } = globalThis as unknown as {
+			WeakRef: new ( target: Y.Doc ) => { deref: () => Y.Doc | undefined };
+		};
+		const previous = new Ref( getPostRoomDoc( room ) as Y.Doc );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		// Nothing in the room holds the previous document. The bridge has its own copy.
+		await run( 100 );
+		// The test script runs Node with --expose-gc.
+		const gc = ( globalThis as { gc?: () => void } ).gc;
+		assert.ok( gc, 'Run the tests with --expose-gc' );
+		gc();
+		await wait( 0 );
+		gc();
+		// Not `strictEqual`, which would print the whole document.
+		assert.ok( previous.deref() === undefined, 'The previous document is still referenced' );
+		first.type( '!' );
+		settle();
+		assert.strictEqual( first.text(), 'Hello!' );
 	} );
 
 	it( 'keeps the document of a rotated room after every client left', async () => {

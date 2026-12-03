@@ -11,14 +11,19 @@
  *            whenever the client's document generation or flags change.
  *            Flags: `CAPABILITY_ROTATION`, and `HELLO_UNSYNCED_EDITS` (only
  *            with `CAPABILITY_ROTATION`).
- * - held:    [varuint rotationId] The client holds its local edits.
+ * - held:    [varuint rotationId] The client holds its local edits. 0 answers the
+ *            hold of a stale client, and the server ignores it.
  * - rebuilt: [varuint rotationId][varUint8Array update] The leader's rebuilt document (Yjs V2 update).
- * - abort:   [varuint rotationId] The client cannot take part.
+ * - abort:   [varuint rotationId] The client cannot take part. The server ignores 0.
  *
  * Server to client:
- * - hold:    [varuint rotationId]
+ * - hold:    [varuint rotationId, 0 for a stale client] A stale client holds
+ *            until `replace` with rotation ID 0, or until its connection closes.
  * - rebuild: [varuint rotationId] Sent to the leader only.
  * - replace: [varuint rotationId, 0 for a stale client][varuint generation][varUint8Array update]
+ *            [varUint8Array missed] `missed` has the updates of the previous
+ *            document that the client did not get while it held (a Yjs V1
+ *            update, empty when there are none).
  * - release: [varuint rotationId] The rotation ended without a new document.
  *
  * This module is shared by the server and the editor client, like
@@ -68,7 +73,13 @@ export type ClientRotationMessage =
 export type ServerRotationMessage =
 	| { kind: 'hold'; rotationId: number }
 	| { kind: 'rebuild'; rotationId: number }
-	| { kind: 'replace'; rotationId: number; generation: number; update: Uint8Array }
+	| {
+			kind: 'replace';
+			rotationId: number;
+			generation: number;
+			update: Uint8Array;
+			missed: Uint8Array | null;
+	  }
 	| { kind: 'release'; rotationId: number };
 
 const CLIENT_KINDS = { hello: 0, held: 1, rebuilt: 2, abort: 3 } as const;
@@ -112,6 +123,15 @@ function readUpdate( decoder: decoding.Decoder ): Uint8Array {
 		throw new RotationProtocolError( 'Truncated rotation update' );
 	}
 	return decoding.readUint8Array( decoder, length );
+}
+
+/** An update that may be empty, which means none. */
+function readOptionalUpdate( decoder: decoding.Decoder ): Uint8Array | null {
+	if ( decoder.arr[ decoder.pos ] === 0 ) {
+		decoding.readVarUint( decoder );
+		return null;
+	}
+	return readUpdate( decoder );
 }
 
 function readRotationId( decoder: decoding.Decoder ): number {
@@ -161,7 +181,7 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 			break;
 		}
 		case CLIENT_KINDS.held:
-			message = { kind: 'held', rotationId: readRotationId( decoder ) };
+			message = { kind: 'held', rotationId: readCheckedVarUint( decoder ) };
 			break;
 		case CLIENT_KINDS.rebuilt:
 			message = {
@@ -171,7 +191,7 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 			};
 			break;
 		case CLIENT_KINDS.abort:
-			message = { kind: 'abort', rotationId: readRotationId( decoder ) };
+			message = { kind: 'abort', rotationId: readCheckedVarUint( decoder ) };
 			break;
 		default:
 			throw new RotationProtocolError( 'Unknown client rotation message' );
@@ -186,7 +206,7 @@ export function readServerRotationMessage( decoder: decoding.Decoder ): ServerRo
 	let message: ServerRotationMessage;
 	switch ( kind ) {
 		case SERVER_KINDS.hold:
-			message = { kind: 'hold', rotationId: readRotationId( decoder ) };
+			message = { kind: 'hold', rotationId: readCheckedVarUint( decoder ) };
 			break;
 		case SERVER_KINDS.rebuild:
 			message = { kind: 'rebuild', rotationId: readRotationId( decoder ) };
@@ -197,6 +217,7 @@ export function readServerRotationMessage( decoder: decoding.Decoder ): ServerRo
 				rotationId: readCheckedVarUint( decoder ),
 				generation: readCheckedVarUint( decoder ),
 				update: readUpdate( decoder ),
+				missed: readOptionalUpdate( decoder ),
 			};
 			break;
 		case SERVER_KINDS.release:
@@ -253,6 +274,7 @@ export function encodeServerRotationMessage( message: ServerRotationMessage ): U
 	if ( message.kind === 'replace' ) {
 		encoding.writeVarUint( encoder, message.generation );
 		encoding.writeVarUint8Array( encoder, message.update );
+		encoding.writeVarUint8Array( encoder, message.missed ?? new Uint8Array() );
 	}
 	return encoding.toUint8Array( encoder );
 }

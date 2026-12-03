@@ -532,16 +532,36 @@ function replaceStaleClient( room: PostRoom, connection: PostConnection ): void 
 	}
 	if ( room.bridge && room.bridge.generation === connection.generation ) {
 		// Ask for the client's edits first. See `receiveBridged`.
+		holdStaleClient( room, connection );
 		connection.state = 'bridging';
 		connection.bridgeBacklog = [];
 		sendPayload( room, connection, encodeSyncStep1( room.bridge.stateVector() ) );
+		const timer = setTimeout( () => {
+			if ( connection.state === 'bridging' ) {
+				// The client may be frozen. It subscribes again when it can.
+				log( 'warn', 'stale_client_bridge_timeout', { room: room.name } );
+				closeConnection( room, connection, true );
+			}
+		}, rotationSettings.timeoutMs );
+		timer.unref?.();
 		return;
 	}
 	if ( connection.unsyncedEdits ) {
 		closeForReload( room, connection, 'stale_client_with_unsynced_edits' );
 		return;
 	}
+	holdStaleClient( room, connection );
 	sendReplacement( room, connection );
+}
+
+/**
+ * Tell a stale client to hold its edits, so that none leaves it after the
+ * room read its document. The replacement does not have them, and the client
+ * replays them on it. The room ignores the client's `held`: a stale
+ * connection is not attached.
+ */
+function holdStaleClient( room: PostRoom, connection: PostConnection ): void {
+	sendRotation( room, connection, { kind: 'hold', rotationId: 0 } );
 }
 
 /** Send the room's document to a stale client. */
@@ -552,6 +572,7 @@ function sendReplacement( room: PostRoom, connection: PostConnection ): void {
 		rotationId: 0,
 		generation: room.generation as number,
 		update: Y.encodeStateAsUpdateV2( currentDoc( room ) ),
+		missed: null,
 	} );
 	log( 'info', 'stale_client_replaced', { room: room.name, generation: room.generation } );
 }
@@ -884,6 +905,7 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 			rotationId: rotation.id,
 			generation,
 			update,
+			missed: missedUpdates( previousDoc, rotation, connection ),
 		} );
 	}
 	for ( const connection of connections ) {
@@ -921,6 +943,25 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	room.sizeEstimate = bytesAfter;
 	room.nextCheckBytes = 0;
 	room.skipLogged = false;
+}
+
+/**
+ * The updates that a held client did not get, which the rebuilt document has.
+ * The client merges its held edits with them before it applies them to the
+ * rebuilt document, which would otherwise undo them.
+ */
+function missedUpdates(
+	doc: Y.Doc,
+	rotation: Rotation,
+	connection: PostConnection
+): Uint8Array | null {
+	// The leader gets every update while it holds.
+	if ( connection === rotation.leader || ! connection.holdStateVector ) {
+		return null;
+	}
+	const missed = Y.encodeStateAsUpdate( doc, connection.holdStateVector );
+	// Two bytes encode an update without structs or deletions.
+	return missed.byteLength > 2 ? missed : null;
 }
 
 function startBridge( room: PostRoom, previousDoc: Y.Doc, doc: Y.Doc, generation: number ): void {

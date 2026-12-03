@@ -1,6 +1,6 @@
 import * as decoding from 'lib0/decoding';
 import assert from 'node:assert';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import * as Yjs from 'yjs';
 
 import {
@@ -80,15 +80,16 @@ function setup( replace: DocumentRotation[ 'replace' ] ) {
 		const first = RecordingSocket.sent[ 0 ] as Uint8Array;
 		return first[ 0 ] === ROTATION_MESSAGE_TYPE ? decodeClientRotationMessage( first ) : null;
 	};
-	return { doc, hooks, calls, provider, nextHello };
+	return { doc, hooks, calls, provider, socket, nextHello };
 }
 
-const replaceMessage = ( rotationId: number ) =>
+const replaceMessage = ( rotationId: number, missed: Uint8Array | null = null ) =>
 	encodeServerRotationMessage( {
 		kind: 'replace',
 		rotationId,
 		generation: 1,
 		update: new Uint8Array( [ 1 ] ),
+		missed,
 	} );
 
 describe( 'document rotation client', () => {
@@ -125,6 +126,62 @@ describe( 'document rotation client', () => {
 			await new Promise( resolve => setTimeout( resolve, 0 ) );
 		}
 		assert.deepStrictEqual( calls, [ 'reconnect', 'reconnect', 'stop' ] );
+	} );
+
+	it( 'gives Gutenberg the missed updates, and sends nothing more of the old document', () => {
+		const calls: Array< [ Uint8Array, Uint8Array | undefined ] > = [];
+		const { provider, socket, nextHello } = setup( ( update, missed ) => {
+			calls.push( [ update, missed ] );
+			return new Promise( () => {} );
+		} );
+		nextHello();
+		deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId: 7 } ) );
+		deliver( provider, replaceMessage( 7, new Uint8Array( [ 5, 6 ] ) ) );
+		assert.deepStrictEqual( calls, [ [ new Uint8Array( [ 1 ] ), new Uint8Array( [ 5, 6 ] ) ] ] );
+
+		// A sync message of the old document does not leave; awareness does.
+		RecordingSocket.sent = [];
+		socket.send( new Uint8Array( [ 0, 2, 1 ] ) );
+		socket.send( new Uint8Array( [ 1, 1 ] ) );
+		assert.deepStrictEqual( RecordingSocket.sent, [ new Uint8Array( [ 1, 1 ] ) ] );
+	} );
+
+	it( 'holds as a stale client without answering, until the server sends the document', () => {
+		const calls: Array< Uint8Array | undefined > = [];
+		const { hooks, provider, nextHello } = setup( ( _update, missed ) => {
+			calls.push( missed );
+			return new Promise( () => {} );
+		} );
+		nextHello();
+		RecordingSocket.sent = [];
+		deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId: 0 } ) );
+		assert.deepStrictEqual( hooks, [ 'hold' ] );
+		assert.deepStrictEqual( RecordingSocket.sent, [] );
+
+		deliver( provider, replaceMessage( 0 ) );
+		assert.deepStrictEqual( calls, [ undefined ] );
+		// The hold ended with the replacement, so a closed connection does
+		// not release the held edits on the old document.
+		provider.emit( 'connection-close' );
+		assert.deepStrictEqual( hooks, [ 'hold' ] );
+	} );
+
+	it( 'releases once when the hold times out before the server ends it', () => {
+		mock.timers.enable( { apis: [ 'setTimeout' ] } );
+		try {
+			const { hooks, provider, nextHello } = setup( () => Promise.resolve() );
+			nextHello();
+			deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId: 7 } ) );
+			mock.timers.tick( 30_000 );
+			assert.deepStrictEqual( hooks, [ 'hold', 'release' ] );
+
+			// The server's own release, or a closed connection, comes later.
+			deliver( provider, encodeServerRotationMessage( { kind: 'release', rotationId: 7 } ) );
+			provider.emit( 'connection-close' );
+			assert.deepStrictEqual( hooks, [ 'hold', 'release' ] );
+		} finally {
+			mock.timers.reset();
+		}
 	} );
 
 	it( 'tells the server about edits made while not synced', () => {

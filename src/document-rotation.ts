@@ -34,10 +34,12 @@ import type * as Y from 'yjs';
 
 /** The rotation hooks of Gutenberg's sync manager. Older versions do not have them. */
 export interface DocumentRotation {
-	hold: ( onBreak?: () => void ) => void;
+	/** An undo or redo while holding waits with the held edits. */
+	hold: () => void;
 	release: () => void;
 	rebuild: () => Uint8Array;
-	replace: ( update: Uint8Array ) => Promise< void >;
+	/** `missed` has the updates that the document did not get while holding. */
+	replace: ( update: Uint8Array, missed?: Uint8Array ) => Promise< void >;
 }
 
 const STATE_MAP_KEY = 'state';
@@ -135,6 +137,12 @@ export function createRoomRotation(
 			...args: ConstructorParameters< typeof WebSocket >
 		) => WebSocket ) {
 			public override send( data: Sendable ): void {
+				// Once the document is being replaced, Gutenberg carries its
+				// changes to the new one, including the updates that the
+				// server sent with the replacement.
+				if ( replaced && data instanceof Uint8Array && data[ 0 ] === MESSAGE_SYNC ) {
+					return;
+				}
 				// The generation can change between two messages, for example
 				// when the persisted document loads. The server must know it
 				// before it reads the message.
@@ -177,6 +185,50 @@ export function createRoomRotation(
 		}
 	}
 
+	function replaceDocument( message: Extract< ServerRotationMessage, { kind: 'replace' } > ): void {
+		if ( ! documentRotation ) {
+			return;
+		}
+		// A rotation ID of 0 replaces a stale document, without a hold.
+		if ( message.rotationId !== 0 && active?.id !== message.rotationId ) {
+			logger.warn( 'Replacing after the hold ended', { rotationId: message.rotationId } );
+		}
+		stopHolding();
+		replaced = true;
+		logger.info( 'Replacing the document', { generation: message.generation } );
+		documentRotation.replace( message.update, message.missed ?? undefined ).then(
+			() => {
+				replaceFailures = 0;
+			},
+			( error: unknown ) => {
+				// Gutenberg keeps the current document when it cannot
+				// load the new one, still holding. Apply the held edits,
+				// so that the user can keep editing.
+				logger.error( 'Could not replace the document; keeping it', { error } );
+				try {
+					documentRotation.release();
+				} catch ( releaseError: unknown ) {
+					logger.error( 'Could not release held edits', { error: releaseError } );
+				}
+				// The server stopped reading this connection, so it may
+				// not have these edits.
+				unsyncedEdits = true;
+				replaceFailures += 1;
+				if ( replaceFailures >= MAX_REPLACE_ATTEMPTS ) {
+					logger.error( 'Could not replace the document; stopping', {
+						attempts: replaceFailures,
+					} );
+					connection?.stop();
+					return;
+				}
+				// As a stale client, this tab gets the current
+				// document again, after the server took its edits.
+				replaced = false;
+				connection?.reconnect();
+			}
+		);
+	}
+
 	function handle( message: ServerRotationMessage ): void {
 		switch ( message.kind ) {
 			case 'hold': {
@@ -186,14 +238,7 @@ export function createRoomRotation(
 				}
 				if ( ! active ) {
 					try {
-						documentRotation.hold( () => {
-							// An undo or redo applied the held edits.
-							if ( active ) {
-								const rotationId = active.id;
-								stopHolding();
-								send( { kind: 'abort', rotationId } );
-							}
-						} );
+						documentRotation.hold();
 					} catch ( error: unknown ) {
 						logger.warn( 'Could not hold for a rotation', { error } );
 						send( { kind: 'abort', rotationId: message.rotationId } );
@@ -209,7 +254,11 @@ export function createRoomRotation(
 						releaseLocally();
 					}, CLIENT_HOLD_TIMEOUT_MS ),
 				};
-				send( { kind: 'held', rotationId: message.rotationId } );
+				// A stale client holds until the server sends the current
+				// document, without answering.
+				if ( message.rotationId !== 0 ) {
+					send( { kind: 'held', rotationId: message.rotationId } );
+				}
 				return;
 			}
 
@@ -234,50 +283,9 @@ export function createRoomRotation(
 				return;
 			}
 
-			case 'replace': {
-				if ( ! documentRotation ) {
-					return;
-				}
-				// A rotation ID of 0 replaces a stale document, without a hold.
-				if ( message.rotationId !== 0 && active?.id !== message.rotationId ) {
-					logger.warn( 'Replacing after the hold ended', { rotationId: message.rotationId } );
-				}
-				stopHolding();
-				replaced = true;
-				logger.info( 'Replacing the document', { generation: message.generation } );
-				documentRotation.replace( message.update ).then(
-					() => {
-						replaceFailures = 0;
-					},
-					( error: unknown ) => {
-						// Gutenberg keeps the current document when it cannot
-						// load the new one, still holding. Apply the held edits,
-						// so that the user can keep editing.
-						logger.error( 'Could not replace the document; keeping it', { error } );
-						try {
-							documentRotation.release();
-						} catch ( releaseError: unknown ) {
-							logger.error( 'Could not release held edits', { error: releaseError } );
-						}
-						// The server stopped reading this connection, so it may
-						// not have these edits.
-						unsyncedEdits = true;
-						replaceFailures += 1;
-						if ( replaceFailures >= MAX_REPLACE_ATTEMPTS ) {
-							logger.error( 'Could not replace the document; stopping', {
-								attempts: replaceFailures,
-							} );
-							connection?.stop();
-							return;
-						}
-						// As a stale client, this tab gets the current
-						// document again, after the server took its edits.
-						replaced = false;
-						connection?.reconnect();
-					}
-				);
+			case 'replace':
+				replaceDocument( message );
 				return;
-			}
 
 			case 'release':
 				if ( active?.id === message.rotationId ) {
