@@ -27,7 +27,8 @@
  *
  * The bridge supports the types and content that Gutenberg stores: maps,
  * arrays and texts, without text formatting. An update with anything else
- * fails with `BridgeError` before it changes the new document.
+ * fails with `BridgeError` before it changes the new document. A failure
+ * while the bridge changes the new document undoes what it changed.
  */
 
 import * as Y from 'yjs';
@@ -55,17 +56,6 @@ type Type = Y.AbstractType< any >;
 
 function isCountableLive( item: Y.Item ): boolean {
 	return ! item.deleted && item.countable;
-}
-
-/** The index of the first character of `item` among the visible content of its parent. */
-function indexOf( parent: Type, item: Y.Item ): number {
-	let index = 0;
-	for ( let n = parent._start; n !== null && n !== item; n = n.right ) {
-		if ( isCountableLive( n ) ) {
-			index += n.length;
-		}
-	}
-	return index;
 }
 
 function contentKey( item: Y.Item, offset: number, len: number ): string {
@@ -96,6 +86,17 @@ function createEmptyLike( type: Type ): Type {
 	throw new BridgeError( 'Unsupported type' );
 }
 
+/**
+ * Limits for one update, so that one client cannot stall the room's worker.
+ * Finding the index of an item walks its parent's items, and Yjs walks them
+ * again for each insert or delete by index, so an update with many changes
+ * in a long list costs the square of its size. Offline typing makes a few
+ * changes per paragraph. Past either limit the update fails, and the client
+ * keeps its edits by reloading.
+ */
+export const MAX_BRIDGE_STEPS = 2_000_000;
+export const MAX_BRIDGE_CHANGES = 5_000;
+
 export class GenerationBridge {
 	/** The generation of the old document. */
 	public readonly generation: number;
@@ -104,6 +105,10 @@ export class GenerationBridge {
 	private readonly oldDoc: Y.Doc;
 	private readonly newDoc: Y.Doc;
 	private readonly segments = new Map< number, Segment[] >();
+	/** Items visited by the current update. See `MAX_BRIDGE_STEPS`. */
+	private steps = 0;
+	/** Inserts and deletes made by the current update. See `MAX_BRIDGE_CHANGES`. */
+	private changes = 0;
 
 	/**
 	 * @param source     The old document, at the rotation.
@@ -151,6 +156,8 @@ export class GenerationBridge {
 	 *                       or misses updates it depends on.
 	 */
 	public apply( update: Uint8Array ): void {
+		this.steps = 0;
+		this.changes = 0;
 		const result: { failure: Error | null } = { failure: null };
 		const onAfterTransaction = ( transaction: Y.Transaction ): void => {
 			if ( result.failure === null ) {
@@ -175,6 +182,28 @@ export class GenerationBridge {
 		if ( this.oldDoc.store.pendingStructs !== null || this.oldDoc.store.pendingDs !== null ) {
 			throw new BridgeError( 'The update depends on updates the server does not have' );
 		}
+	}
+
+	private countChange(): void {
+		this.changes += 1;
+		if ( this.changes > MAX_BRIDGE_CHANGES ) {
+			throw new BridgeError( 'The update is too large to carry over' );
+		}
+	}
+
+	/** The index of the first character of `item` among the visible content of its parent. */
+	private indexOf( parent: Type, item: Y.Item ): number {
+		let index = 0;
+		for ( let n = parent._start; n !== null && n !== item; n = n.right ) {
+			this.steps += 1;
+			if ( this.steps > MAX_BRIDGE_STEPS ) {
+				throw new BridgeError( 'The update is too large to carry over' );
+			}
+			if ( isCountableLive( n ) ) {
+				index += n.length;
+			}
+		}
+		return index;
 	}
 
 	// Pairing at construction.
@@ -315,8 +344,9 @@ export class GenerationBridge {
 		const ranges: Array< [ Y.ID, number ] > = [];
 		const list = this.segments.get( client ) ?? [];
 		const end = clock + len;
-		for ( const segment of list.slice( Math.max( 0, this.findSegment( list, clock ) ) ) ) {
-			if ( segment.clock >= end ) {
+		for ( let index = Math.max( 0, this.findSegment( list, clock ) ); ; index++ ) {
+			const segment = list[ index ];
+			if ( ! segment || segment.clock >= end ) {
 				break;
 			}
 			const start = Math.max( clock, segment.clock );
@@ -387,46 +417,58 @@ export class GenerationBridge {
 			}
 		}
 
-		this.newDoc.transact( () => {
-			const sequences = new Map< Type, Set< Y.Item > >();
-			for ( const item of roots ) {
-				const parent = item.parent as Type;
-				const target = targets.get( parent ) as Type | null;
-				if ( target === null ) {
-					// Someone deleted the parent on the new document. Yjs also
-					// drops edits inside a deleted type.
-					continue;
+		// Undoes a translation that fails halfway, so that no part of an edit
+		// stays on the new document.
+		const undo = new Y.UndoManager( Array.from( this.newDoc.share.values() ), {
+			trackedOrigins: new Set( [ BRIDGE_ORIGIN ] ),
+			captureTimeout: 0,
+		} );
+		try {
+			this.newDoc.transact( () => this.change( roots, deleted, targets ), BRIDGE_ORIGIN );
+		} catch ( error ) {
+			undo.undo();
+			throw error;
+		} finally {
+			undo.destroy();
+		}
+	}
+
+	/** Make the changes of one transaction on the new document. */
+	private change( roots: Y.Item[], deleted: Y.Item[], targets: Map< Type, Type | null > ): void {
+		const sequences = new Map< Type, Set< Y.Item > >();
+		for ( const item of roots ) {
+			const parent = item.parent as Type;
+			const target = targets.get( parent ) as Type | null;
+			if ( target === null ) {
+				// Someone deleted the parent on the new document. Yjs also
+				// drops edits inside a deleted type.
+				continue;
+			}
+			if ( item.parentSub !== null ) {
+				this.copy( item, target, item.parentSub );
+			} else {
+				let items = sequences.get( parent );
+				if ( ! items ) {
+					items = new Set();
+					sequences.set( parent, items );
 				}
-				if ( item.parentSub !== null ) {
-					this.copy( item, target, item.parentSub );
-				} else {
-					let items = sequences.get( parent );
-					if ( ! items ) {
-						items = new Set();
-						sequences.set( parent, items );
-					}
-					items.add( item );
+				items.add( item );
+			}
+		}
+		// Left to right, so that each insert finds the one before it.
+		sequences.forEach( ( items, parent ) => {
+			const target = targets.get( parent ) as Type;
+			for ( let item = parent._start; item !== null; item = item.right ) {
+				if ( items.has( item ) ) {
+					this.copy( item, target, this.indexAfterLeft( item, target ) );
 				}
 			}
-			// Left to right, so that each insert finds the one before it.
-			sequences.forEach( ( items, parent ) => {
-				const target = targets.get( parent ) as Type;
-				for ( let item = parent._start; item !== null; item = item.right ) {
-					if ( items.has( item ) ) {
-						this.copy( item, target, this.indexAfterLeft( item, target ) );
-					}
-				}
-			} );
-			for ( const item of deleted ) {
-				for ( const [ id, len ] of this.lookupRange(
-					item.id.client,
-					item.id.clock,
-					item.length
-				) ) {
-					this.deleteRange( id, len );
-				}
+		} );
+		for ( const item of deleted ) {
+			for ( const [ id, len ] of this.lookupRange( item.id.client, item.id.clock, item.length ) ) {
+				this.deleteRange( id, len );
 			}
-		}, BRIDGE_ORIGIN );
+		}
 	}
 
 	/** Throw unless the bridge can copy an item and its content. */
@@ -501,7 +543,7 @@ export class GenerationBridge {
 				throw new BridgeError( 'The new document has other content' );
 			}
 			return (
-				indexOf( target, anchor ) +
+				this.indexOf( target, anchor ) +
 				( isCountableLive( anchor ) ? id.clock - anchor.id.clock + 1 : 0 )
 			);
 		}
@@ -510,6 +552,7 @@ export class GenerationBridge {
 
 	/** Copy an item to the new document, and remember where it went. */
 	private copy( item: Y.Item, target: Type, place: number | string ): void {
+		this.countChange();
 		const client = this.newDoc.clientID;
 		const before = Y.getState( this.newDoc.store, client );
 		const content = item.content;
@@ -569,13 +612,14 @@ export class GenerationBridge {
 			// A collected struct is deleted already.
 			const item = struct instanceof Y.Item ? struct : null;
 			if ( item !== null && ! item.deleted ) {
+				this.countChange();
 				const parent = item.parent as Type;
 				if ( item.parentSub !== null ) {
 					if ( parent._map.get( item.parentSub ) === item ) {
 						( parent as unknown as Y.Map< unknown > ).delete( item.parentSub );
 					}
 				} else if ( parent instanceof Y.Text || parent instanceof Y.Array ) {
-					parent.delete( indexOf( parent, item ) + offset, count );
+					parent.delete( this.indexOf( parent, item ) + offset, count );
 				} else {
 					throw new BridgeError( 'Unsupported parent type' );
 				}

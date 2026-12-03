@@ -639,21 +639,32 @@ function bridgeSyncMessage(
 	if ( ! bridge || ! canBridge( room, connection ) ) {
 		return false;
 	}
-	const decoder = decoding.createDecoder( payload );
-	decoding.readVarUint( decoder );
-	decoding.readVarUint( decoder );
-	const update = decoding.readVarUint8Array( decoder );
+	let bytes: number;
 	try {
+		const decoder = decoding.createDecoder( payload );
+		decoding.readVarUint( decoder );
+		decoding.readVarUint( decoder );
+		const update = decoding.readVarUint8Array( decoder );
+		bytes = update.byteLength;
 		bridge.apply( update );
 	} catch ( error ) {
-		if ( ! ( error instanceof BridgeError ) ) {
-			throw error;
+		// A `BridgeError` leaves the new document as it was. Any other error
+		// (a message that does not decode, an update that Yjs cannot apply,
+		// or a Yjs version whose internals the bridge does not know) may have
+		// left the bridge's copy out of step with the new document, so the
+		// bridge carries no more edits.
+		const expected = error instanceof BridgeError;
+		log( 'warn', 'doc_rotation_bridge_failed', {
+			room: room.name,
+			reason: expected ? error.message : 'unexpected_error',
+		} );
+		if ( ! expected ) {
+			dropBridge( room );
 		}
-		log( 'warn', 'doc_rotation_bridge_failed', { room: room.name, reason: error.message } );
 		return false;
 	}
 	room.edited = true;
-	noteGrowth( room, update.byteLength );
+	noteGrowth( room, bytes );
 	return true;
 }
 
@@ -1032,11 +1043,11 @@ function startBridge(
 	try {
 		room.bridge = new GenerationBridge( previousDoc, doc, generation, generationId );
 	} catch ( error ) {
-		if ( ! ( error instanceof BridgeError ) ) {
-			throw error;
-		}
 		// Stale clients then keep their unsynced edits by reloading.
-		log( 'warn', 'doc_rotation_bridge_unavailable', { room: room.name, reason: error.message } );
+		log( 'warn', 'doc_rotation_bridge_unavailable', {
+			room: room.name,
+			reason: error instanceof BridgeError ? error.message : 'unexpected_error',
+		} );
 		return;
 	}
 	room.bridgeTimer = setTimeout( () => dropBridge( room ), rotationSettings.bridgeMs );

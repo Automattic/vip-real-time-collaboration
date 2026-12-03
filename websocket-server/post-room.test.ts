@@ -767,6 +767,38 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( second.text(), 'Hello late' );
 	} );
 
+	it( 'keeps serving the room when a bridged message cannot be read', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		first.type( 'Hello' );
+		settle();
+		const offlineDoc = new Y.Doc();
+		Y.applyUpdate( offlineDoc, Y.encodeStateAsUpdate( first.doc ) );
+		first.churn( 200 );
+		// The second tab has not read `replace` yet, so its connection is retired.
+		second.delayReplace = true;
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+
+		// A stale client whose step 2 cannot be read is closed for reload.
+		const stale = client( room, { unsyncedEdits: true }, offlineDoc );
+		assert.ok( stale.inboxHas( 'hold' ) );
+		assert.doesNotThrow( () => stale.send( Uint8Array.of( 0, 1, 3, 99, 99, 99 ) ) );
+		assert.strictEqual( stale.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+
+		// A retired connection sends a truncated update, and one that Yjs
+		// cannot decode.
+		assert.doesNotThrow( () => second.send( Uint8Array.of( 0, 2, 5, 1 ) ) );
+		assert.doesNotThrow( () => second.send( Uint8Array.of( 0, 2, 3, 99, 99, 99 ) ) );
+
+		second.delayReplace = false;
+		first.type( '!' );
+		settle();
+		assert.strictEqual( first.text(), 'Hello!' );
+		assert.strictEqual( second.text(), 'Hello!' );
+	} );
+
 	it( 'closes a stale client with unsynced edits that it cannot bridge, so the user can reload', async () => {
 		rotationSettings.bridgeMs = 0;
 		const room = uniqueRoom();

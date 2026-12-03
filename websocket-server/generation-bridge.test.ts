@@ -95,6 +95,39 @@ describe( 'generation bridge', () => {
 		assert.strictEqual( textOf( newDoc, 0 ).toJSON(), 'Big ello there world' );
 	} );
 
+	it( 'refuses an update too large to carry over, quickly, and leaves the new document as it was', () => {
+		for ( const change of [ 'insert', 'delete' ] ) {
+			// A paragraph of many separate items, as after long editing.
+			const server = createDoc( [ '' ] );
+			server.transact( () => {
+				for ( let index = 0; index < 50_000; index++ ) {
+					textOf( server, 0 ).insert( 0, 'a' );
+				}
+			} );
+			const offline = copyOf( server );
+			const newDoc = rebuild( server );
+			const before = textOf( newDoc, 0 ).toJSON();
+			const bridge = new GenerationBridge( server, newDoc, 0, 0 );
+			const text = textOf( offline, 0 );
+			offline.transact( () => {
+				for ( let index = 0; index < 20_000; index++ ) {
+					const at = ( index * 7919 ) % ( text.length - 1 );
+					if ( change === 'insert' ) {
+						text.insert( at, 'x' );
+					} else {
+						text.delete( at, 1 );
+					}
+				}
+			} );
+
+			const start = performance.now();
+			assert.throws( () => bridge.apply( offlineUpdate( offline, bridge ) ), BridgeError, change );
+			const elapsed = performance.now() - start;
+			assert.ok( elapsed < 1000, `${ change } took ${ Math.round( elapsed ) } ms` );
+			assert.strictEqual( textOf( newDoc, 0 ).toJSON(), before, change );
+		}
+	} );
+
 	it( 'keeps a deleted range deleted when the new document changed around it', () => {
 		const server = createDoc( [ 'Hello world' ] );
 		const offline = copyOf( server );
