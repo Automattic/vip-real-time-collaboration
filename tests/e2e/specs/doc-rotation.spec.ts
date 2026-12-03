@@ -20,12 +20,7 @@
  */
 import { exec, execSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import {
-	expect,
-	type Browser,
-	type BrowserContext,
-	type Page,
-} from '@playwright/test';
+import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { Editor, RequestUtils, test } from '@wordpress/e2e-test-utils-playwright';
 import NodeWebSocket from 'ws';
 import { WebsocketProvider } from 'y-websocket';
@@ -47,6 +42,8 @@ const WP_ENV_DIR = process.env.WP_ENV_DIR ?? process.cwd();
 const ROTATION_WAIT_MS = 30_000;
 const WS_URL = process.env.WS_URL ?? 'ws://localhost:1241/_ws';
 const WS_RESTART_COMMAND = process.env.WS_RESTART_COMMAND;
+// A shell command that makes the room worker that holds the post rooms fail.
+const WS_CRASH_WORKER_COMMAND = process.env.WS_CRASH_WORKER_COMMAND;
 
 const SERVER_KINDS: Record< number, string > = {
 	10: 'hold',
@@ -66,6 +63,8 @@ type Direction = 'in' | 'out';
 /** Rotation messages seen on one tab's socket, and switches to break it. */
 interface SocketTap {
 	events: Array< { direction: Direction; kind: string } >;
+	/** Console messages of the page, for a failure report. */
+	logs: string[];
 	/** Drop client messages of this kind instead of sending them. */
 	dropOutgoing: Set< string >;
 	/** Refuse new connections and close the current one. */
@@ -76,6 +75,11 @@ interface SocketTap {
 	/** Send this server message instead, for rotation messages of the given kind. */
 	rewriteIncoming?: { kind: string; rewrite: ( payload: Uint8Array ) => Uint8Array };
 	onEvent?: ( direction: Direction, kind: string ) => void;
+	/**
+	 * Milliseconds that each message waits, by direction and rotation kind
+	 * (null for other messages). Messages keep their order.
+	 */
+	latency?: ( direction: Direction, kind: string | null ) => number;
 }
 
 interface Tab {
@@ -92,8 +96,29 @@ function rotationKind( data: string | Buffer, direction: Direction ): string | n
 	}
 	try {
 		const message = decodeMessage( new Uint8Array( data ) );
-		if ( message.type !== 'data' || message.payload[ 0 ] !== ROTATION_MESSAGE_TYPE ) {
+		if ( message.type === 'room_closed' ) {
+			return `room_closed ${ message.code }`;
+		}
+		if (
+			message.type === 'subscribe' ||
+			message.type === 'unsubscribe' ||
+			message.type === 'subscribed'
+		) {
+			return message.type;
+		}
+		if ( message.type !== 'data' ) {
 			return null;
+		}
+		if ( message.payload[ 0 ] !== ROTATION_MESSAGE_TYPE ) {
+			// With TAP_TRACE, sync and awareness messages of post rooms too.
+			if ( ! process.env.TAP_TRACE || ! message.room.includes( '/post-' ) ) {
+				return null;
+			}
+			const kind =
+				message.payload[ 0 ] === 0
+					? [ 'step1', 'step2', 'update' ][ message.payload[ 1 ] ?? 9 ]
+					: 'awareness';
+			return `${ kind }(${ message.payload.byteLength })`;
 		}
 		const kinds = direction === 'in' ? SERVER_KINDS : CLIENT_KINDS;
 		return kinds[ message.payload[ 1 ] ?? -1 ] ?? 'unknown';
@@ -103,7 +128,10 @@ function rotationKind( data: string | Buffer, direction: Direction ): string | n
 }
 
 /** Change the room payload of a multiplex `data` message. */
-function rewriteRoomPayload( data: Buffer, rewrite: ( payload: Uint8Array ) => Uint8Array ): Buffer {
+function rewriteRoomPayload(
+	data: Buffer,
+	rewrite: ( payload: Uint8Array ) => Uint8Array
+): Buffer {
 	const message = decodeMessage( new Uint8Array( data ) );
 	if ( message.type !== 'data' ) {
 		return data;
@@ -128,6 +156,7 @@ async function tapWebSockets( page: Page ): Promise< SocketTap > {
 	let delaying = false;
 	const tap: SocketTap = {
 		events: [],
+		logs: [],
 		dropOutgoing: new Set(),
 		blocked: false,
 		delayIncomingFrom: null,
@@ -143,6 +172,38 @@ async function tapWebSockets( page: Page ): Promise< SocketTap > {
 			return;
 		}
 		const server = ws.connectToServer();
+		// Messages of each direction wait in order, as on a real connection:
+		// each goes out at its own time, but never before the one before it.
+		const queues: Record< Direction, Array< { at: number; send: () => void } > > = {
+			in: [],
+			out: [],
+		};
+		const drain = ( direction: Direction ) => {
+			const queue = queues[ direction ];
+			while ( queue.length > 0 && queue[ 0 ]!.at <= Date.now() ) {
+				try {
+					queue.shift()!.send();
+				} catch {
+					// The socket closed while the message waited.
+				}
+			}
+			if ( queue.length > 0 ) {
+				setTimeout( () => drain( direction ), queue[ 0 ]!.at - Date.now() );
+			}
+		};
+		const later = ( direction: Direction, kind: string | null, send: () => void ) => {
+			const wait = tap.latency?.( direction, kind ) ?? 0;
+			const queue = queues[ direction ];
+			if ( wait <= 0 && queue.length === 0 ) {
+				send();
+				return;
+			}
+			const previous = queue.length > 0 ? queue[ queue.length - 1 ]!.at : 0;
+			queue.push( { at: Math.max( previous, Date.now() + wait ), send } );
+			if ( queue.length === 1 ) {
+				setTimeout( () => drain( direction ), wait );
+			}
+		};
 		ws.onMessage( message => {
 			const kind = rotationKind( message, 'out' );
 			if ( kind ) {
@@ -152,7 +213,7 @@ async function tapWebSockets( page: Page ): Promise< SocketTap > {
 					return;
 				}
 			}
-			server.send( message );
+			later( 'out', kind, () => server.send( message ) );
 		} );
 		server.onMessage( message => {
 			const kind = rotationKind( message, 'in' );
@@ -171,7 +232,7 @@ async function tapWebSockets( page: Page ): Promise< SocketTap > {
 				delayed.push( () => ws.send( data ) );
 				return;
 			}
-			ws.send( data );
+			later( 'in', kind, () => ws.send( data ) );
 		} );
 		ws.onClose( ( code, reason ) => {
 			void server.close( { code, reason } ).catch( () => {} );
@@ -215,9 +276,19 @@ async function login(
 	return context;
 }
 
+/** Every tab of the current test, to report their messages when it fails. */
+const openedTabs: Tab[] = [];
+
 async function openEditor( name: string, context: BrowserContext, postId: number ): Promise< Tab > {
 	const page = await context.newPage();
 	const tap = await tapWebSockets( page );
+	// The plugin's warnings and errors, and page errors, for a failure report.
+	page.on( 'console', message => {
+		if ( message.type() === 'error' || message.text().startsWith( '[vip-rtc' ) ) {
+			tap.logs.push( `${ message.type() }: ${ message.text() }`.slice( 0, 300 ) );
+		}
+	} );
+	page.on( 'pageerror', error => tap.logs.push( `pageerror: ${ error.message }`.slice( 0, 300 ) ) );
 	// Keep the page's sockets, so that a test can close them as the page would.
 	await page.addInitScript( () => {
 		const sockets: WebSocket[] = [];
@@ -236,7 +307,9 @@ async function openEditor( name: string, context: BrowserContext, postId: number
 	await editor.canvas.locator( 'body > *' ).first().waitFor( { state: 'attached' } );
 	// Wait until the room is subscribed and synced.
 	await expect.poll( () => count( tap, 'out', 'hello' ), { timeout: 15_000 } ).toBeGreaterThan( 0 );
-	return { name, context, page, editor, tap };
+	const tab = { name, context, page, editor, tap };
+	openedTabs.push( tab );
+	return tab;
 }
 
 const contentOf = ( tab: Tab ): Promise< string > =>
@@ -250,15 +323,44 @@ const occurrences = ( haystack: string, needle: string ): number =>
 /** Wait until every tab shows the same content, and return it. */
 async function expectSameContent( tabs: Tab[] ): Promise< string > {
 	let contents: string[] = [];
+	// The same content in two polls in a row: tabs can agree for a moment
+	// while an edit is still on its way.
+	let previous: string | null = null;
 	await expect
 		.poll(
 			async () => {
 				contents = await Promise.all( tabs.map( contentOf ) );
-				return contents.every( content => content === contents[ 0 ] );
+				const same = contents.every( content => content === contents[ 0 ] );
+				const settled = same && previous === contents[ 0 ];
+				previous = same ? ( contents[ 0 ] as string ) : null;
+				return settled;
 			},
-			{ timeout: 15_000 }
+			{ timeout: 15_000, intervals: [ 500 ] }
 		)
-		.toBe( true );
+		.toBe( true )
+		.catch( error => {
+			// Where the first different tab differs from the first tab.
+			const first = contents[ 0 ] ?? '';
+			const other = contents.find( content => content !== first ) ?? '';
+			let at = 0;
+			while ( at < first.length && first[ at ] === other[ at ] ) {
+				at++;
+			}
+			const around = ( text: string ) =>
+				JSON.stringify( text.slice( Math.max( 0, at - 80 ), at + 120 ) );
+			throw new Error(
+				`${ error }\nTabs: ${ tabs.map( tab => tab.name ).join( ', ' ) }\nFirst: ${ around(
+					first
+				) }\nOther (${ tabs[ contents.indexOf( other ) ]?.name }): ${ around( other ) }\n${ tabs
+					.map(
+						tab =>
+							`${ tab.name }: ${ tab.tap.events
+								.map( event => `${ event.direction }:${ event.kind }` )
+								.join( ' ' ) }`
+					)
+					.join( '\n' ) }`
+			);
+		} );
 	return contents[ 0 ] ?? '';
 }
 
@@ -274,7 +376,9 @@ function presenceOrder( tab: Tab ): Promise< string[] > {
 	return tab.page
 		.getByRole( 'button', { name: /Collaborators list/ } )
 		.locator( '[aria-label]' )
-		.evaluateAll( elements => elements.map( element => element.getAttribute( 'aria-label' ) ?? '' ) );
+		.evaluateAll( elements =>
+			elements.map( element => element.getAttribute( 'aria-label' ) ?? '' )
+		);
 }
 
 /** Record every join or leave notice of a tab from now on. */
@@ -358,8 +462,90 @@ function readPersistedDoc( postId: number ): { generation: number; bytes: number
 	return { generation: typeof generation === 'number' ? generation : 0, bytes: update.byteLength };
 }
 
+function run( command: string ): Promise< void > {
+	return new Promise( ( resolve, reject ) =>
+		exec( command, error => ( error ? reject( error ) : resolve() ) )
+	);
+}
+
+/** Matches one typed token, and not a longer one that starts with it. */
+const tokenPattern = ( token: string ) => new RegExp( `${ token }(?![0-9])`, 'g' );
+
+/** Expect each token of a typist exactly once in the content. */
+function expectEachTokenOnce( content: string, prefix: string, total: number ): void {
+	const wrong = Array.from( { length: total }, ( _, index ) => `${ prefix }${ index }` )
+		.map( token => [ token, content.match( tokenPattern( token ) )?.length ?? 0 ] as const )
+		.filter( ( [ , found ] ) => found !== 1 );
+	// The typed run, to see what happened to the wrong tokens.
+	const start = content.indexOf( ` ${ prefix }0` );
+	const run = content.slice(
+		Math.max( 0, start - 40 ),
+		start + total * ( prefix.length + 4 ) + 80
+	);
+	expect( wrong, `tokens of ${ prefix } in: ${ run }` ).toEqual( [] );
+}
+
+/** Type numbered tokens into the paragraph that contains `text`. */
+async function typeTokens(
+	tab: Tab,
+	text: string,
+	prefix: string,
+	total: number,
+	delay = 15
+): Promise< void > {
+	await clickParagraph( tab, text );
+	for ( let index = 0; index < total; index++ ) {
+		await tab.page.keyboard.type( ` ${ prefix }${ index }`, { delay } );
+	}
+}
+
+/** Add paragraphs at the end of the post, without moving anyone's selection. */
+function appendParagraphs( tab: Tab, contents: string[] ): Promise< void > {
+	return tab.page.evaluate( texts => {
+		const { dispatch, select } = ( window as any ).wp.data;
+		const { createBlock } = ( window as any ).wp.blocks;
+		dispatch( 'core/block-editor' ).insertBlocks(
+			texts.map( content => createBlock( 'core/paragraph', { content } ) ),
+			select( 'core/block-editor' ).getBlockCount(),
+			undefined,
+			false
+		);
+	}, contents );
+}
+
+/** Save the post as the Save button does, without moving the focus. */
+function savePost( tab: Tab ): Promise< void > {
+	return tab.page.evaluate( async () => {
+		const { dispatch, select } = ( window as any ).wp.data;
+		await dispatch( 'core/editor' ).savePost();
+		if ( select( 'core/editor' ).didPostSaveRequestFail() ) {
+			throw new Error( 'The post did not save' );
+		}
+	} );
+}
+
 async function clickParagraph( tab: Tab, text: string ): Promise< void > {
-	await tab.editor.canvas.getByText( text, { exact: false } ).first().click();
+	const paragraph = tab.editor.canvas
+		.locator( '[data-type="core/paragraph"]', { hasText: text } )
+		.first();
+	// While other users change the blocks, a click can land on the inserter
+	// between blocks, and the keystrokes then go to its search field. Check
+	// that the editor's caret is in the paragraph and no field has the focus.
+	await expect( async () => {
+		await paragraph.click();
+		const blockId = await paragraph.getAttribute( 'data-block' );
+		expect(
+			await tab.page.evaluate( () => {
+				const start = ( window as any ).wp.data.select( 'core/block-editor' ).getSelectionStart();
+				const focused = document.activeElement?.tagName;
+				return {
+					clientId: start?.clientId,
+					hasOffset: 'number' === typeof start?.offset,
+					inField: focused === 'INPUT' || focused === 'TEXTAREA',
+				};
+			} )
+		).toEqual( { clientId: blockId, hasOffset: true, inField: false } );
+	} ).toPass( { timeout: 15_000 } );
 	await tab.page.keyboard.press( 'End' );
 }
 
@@ -387,7 +573,7 @@ test.describe( 'Document rotation', () => {
 		await requestUtils.activatePlugin( 'gutenberg' );
 		await requestUtils.activatePlugin( 'vip-real-time-collaboration' );
 		await requestUtils.deleteAllUsers();
-		for ( const username of [ 'editor-b', 'editor-c' ] ) {
+		for ( const username of [ 'editor-b', 'editor-c', 'editor-d', 'editor-e' ] ) {
 			await requestUtils.createUser( {
 				username,
 				email: `${ username }@example.com`,
@@ -412,7 +598,22 @@ test.describe( 'Document rotation', () => {
 		postId = post.id;
 	} );
 
-	test.afterEach( async ( { requestUtils } ) => {
+	test.afterEach( async ( { requestUtils }, testInfo ) => {
+		if ( testInfo.status !== testInfo.expectedStatus ) {
+			for ( const tab of openedTabs ) {
+				// eslint-disable-next-line no-console
+				console.log(
+					`${ tab.name }: ${ tab.tap.events
+						.map( event => `${ event.direction }:${ event.kind }` )
+						.join( ' ' ) }`
+				);
+				for ( const line of tab.tap.logs ) {
+					// eslint-disable-next-line no-console
+					console.log( `${ tab.name } log: ${ line }` );
+				}
+			}
+		}
+		openedTabs.length = 0;
 		for ( const tab of tabs.splice( 0 ) ) {
 			await tab.context.close().catch( () => {} );
 		}
@@ -818,8 +1019,9 @@ test.describe( 'Document rotation', () => {
 		await waitForEvent( b, 'in', 'replace' );
 		await clickParagraph( b, 'B before.' );
 		await b.page.keyboard.press( 'ControlOrMeta+z' );
-		await expect.poll( async () => occurrences( await contentOf( b ), 'B before.' ) ).toBe( 0 );
+		// B still holds, so the undo waits, and applies on the new document.
 		b.tap.flush();
+		await expect.poll( async () => occurrences( await contentOf( b ), 'B before.' ) ).toBe( 0 );
 
 		await expect.poll( async () => occurrences( await contentOf( a ), 'B before.' ) ).toBe( 0 );
 		let content = await expectSameContent( [ a, b ] );
@@ -901,7 +1103,13 @@ test.describe( 'Document rotation', () => {
 		const legacyPage = await context.newPage();
 		const tap = await tapWebSockets( legacyPage );
 		tap.dropOutgoing.add( 'hello' );
-		tabs.push( { name: 'legacy', context, page: legacyPage, editor: new Editor( { page: legacyPage } ), tap } );
+		tabs.push( {
+			name: 'legacy',
+			context,
+			page: legacyPage,
+			editor: new Editor( { page: legacyPage } ),
+			tap,
+		} );
 		await legacyPage.goto( `/wp-admin/post.php?post=${ postId }&action=edit` );
 
 		await expect( legacyPage.getByText( /refresh the page/i ) ).toBeVisible( { timeout: 30_000 } );
@@ -911,7 +1119,10 @@ test.describe( 'Document rotation', () => {
 		await expectNoDisconnectNotice( a );
 	} );
 
-	test( 'keeps unsaved edits of a rotated post when every tab closes', async ( { browser, page } ) => {
+	test( 'keeps unsaved edits of a rotated post when every tab closes', async ( {
+		browser,
+		page,
+	} ) => {
 		const a = await openEditor(
 			'admin',
 			await browser.newContext( { storageState: await page.context().storageState() } ),
@@ -945,5 +1156,530 @@ test.describe( 'Document rotation', () => {
 		await reopened.page.waitForTimeout( 2000 );
 		expect( await contentOf( reopened ) ).toBe( content );
 		await expectNoDisconnectNotice( reopened );
+	} );
+	async function openTabs( browser: Browser, page: Page, total: number ): Promise< Tab[] > {
+		const opened = [ await openEditor( 'admin', page.context(), postId ) ];
+		for ( const name of [ 'editor-b', 'editor-c', 'editor-d', 'editor-e' ].slice( 0, total - 1 ) ) {
+			const tab = await openEditor( name, await login( browser, name, password ), postId );
+			tabs.push( tab );
+			opened.push( tab );
+		}
+		for ( const tab of opened ) {
+			await expectPresence( tab, total );
+		}
+		return opened;
+	}
+
+	test( 'keeps every keystroke of five users typing through each phase, with a paste and a bulk delete', async ( {
+		browser,
+		page,
+	} ) => {
+		const all = await openTabs( browser, page, 5 );
+		const [ a, ...typists ] = all as [ Tab, ...Tab[] ];
+		const prefixes = [ 'bw', 'cw', 'dw', 'ew' ];
+		await appendParagraphs( a, [
+			...prefixes.map( prefix => `Para ${ prefix }.` ),
+			...Array.from( { length: 20 }, ( _, index ) => `Doomed ${ index }.` ),
+		] );
+		await expectSameContent( all );
+
+		// Every phase lasts: the leader's rebuilt document waits, and so does
+		// each tab's new document.
+		a.tap.latency = ( direction, kind ) => ( direction === 'out' && kind === 'rebuilt' ? 3000 : 0 );
+		typists.forEach( ( tab, index ) => {
+			tab.tap.latency = ( direction, kind ) =>
+				direction === 'in' && kind === 'replace' ? 500 * ( index + 1 ) : 0;
+		} );
+		// D pastes a large block when it is held, and E deletes many blocks
+		// when its new document arrives.
+		const pasted = Array.from(
+			{ length: 150 },
+			( _, index ) => `<p>Pasted ${ index } ${ 'lorem '.repeat( 30 ) }</p>`
+		).join( '' );
+		let paste: Promise< void > | null = null;
+		let bulkDelete: Promise< void > | null = null;
+		( typists[ 2 ] as Tab ).tap.onEvent = ( direction, kind ) => {
+			if ( direction === 'in' && kind === 'hold' && ! paste ) {
+				paste = ( typists[ 2 ] as Tab ).page.evaluate( html => {
+					const { dispatch, select } = ( window as any ).wp.data;
+					const blocks = ( window as any ).wp.blocks.pasteHandler( { HTML: html, mode: 'BLOCKS' } );
+					dispatch( 'core/block-editor' ).insertBlocks(
+						blocks,
+						select( 'core/block-editor' ).getBlockCount(),
+						undefined,
+						false
+					);
+				}, pasted );
+			}
+		};
+		( typists[ 3 ] as Tab ).tap.onEvent = ( direction, kind ) => {
+			if ( direction === 'in' && kind === 'replace' && ! bulkDelete ) {
+				bulkDelete = ( typists[ 3 ] as Tab ).page.evaluate( () => {
+					const { dispatch, select } = ( window as any ).wp.data;
+					const doomed = select( 'core/block-editor' )
+						.getBlocks()
+						.filter( ( block: any ) => String( block.attributes.content ).startsWith( 'Doomed' ) )
+						.map( ( block: any ) => block.clientId );
+					dispatch( 'core/block-editor' ).removeBlocks( doomed, false );
+				} );
+			}
+		};
+
+		const rotatedBefore = await rotations( 'rotated' );
+		const typing = Promise.all(
+			typists.map( ( tab, index ) =>
+				typeTokens( tab, `Para ${ prefixes[ index ] }.`, prefixes[ index ] as string, 120 )
+			)
+		);
+		await a.page.waitForTimeout( 500 );
+		await churn( a, 0, 400 );
+		await typing;
+		await expect
+			.poll( () => rotations( 'rotated' ), { timeout: ROTATION_WAIT_MS } )
+			.toBeGreaterThan( rotatedBefore );
+		await expect.poll( () => paste !== null && bulkDelete !== null ).toBe( true );
+		await paste;
+		await bulkDelete;
+		for ( const tab of all ) {
+			tab.tap.latency = undefined;
+			tab.tap.onEvent = undefined;
+		}
+
+		const content = await expectSameContent( all );
+		prefixes.forEach( prefix => expectEachTokenOnce( content, prefix, 120 ) );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		for ( let index = 0; index < 150; index++ ) {
+			expect( content.match( tokenPattern( `Pasted ${ index }` ) )?.length ?? 0 ).toBe( 1 );
+		}
+		expect( occurrences( content, 'Doomed' ) ).toBe( 0 );
+		for ( const tab of all ) {
+			expect( count( tab.tap, 'in', 'replace' ) ).toBe( 1 );
+			await expectNoDisconnectNotice( tab );
+		}
+
+		// Undo and redo storms through a second rotation.
+		const stormed = content;
+		const storms = Promise.all(
+			typists.map( async tab => {
+				for ( let step = 0; step < 15; step++ ) {
+					await tab.page.keyboard.press( 'ControlOrMeta+z' );
+					await tab.page.waitForTimeout( 60 );
+				}
+				for ( let step = 0; step < 15; step++ ) {
+					await tab.page.keyboard.press( 'ControlOrMeta+Shift+z' );
+					await tab.page.waitForTimeout( 60 );
+				}
+			} )
+		);
+		// The same paragraph as before, so that the other content stays.
+		await churn( a, 0, 1500 );
+		await storms;
+		await expect
+			.poll( () => count( a.tap, 'in', 'replace' ), { timeout: ROTATION_WAIT_MS } )
+			.toBe( 2 );
+		const after = await expectSameContent( all );
+		prefixes.forEach( prefix => expectEachTokenOnce( after, prefix, 120 ) );
+		expect( after.replace( /Churn[^<]*|Churned paragraph\./g, '' ) ).toBe(
+			stormed.replace( /Churn[^<]*|Churned paragraph\./g, '' )
+		);
+	} );
+
+	for ( const [ action, phase, who ] of [
+		[ 'cut', 'hold', 'b' ],
+		[ 'cut', 'rebuild', 'a' ],
+		[ 'cut', 'replace', 'b' ],
+		[ 'cut', 'replace', 'a' ],
+		[ 'restart', 'rebuild', 'a' ],
+		[ 'restart', 'replace', 'b' ],
+		[ 'crash', 'hold', 'b' ],
+		[ 'crash', 'rebuild', 'a' ],
+		[ 'crash', 'replace', 'b' ],
+	] as const ) {
+		const what = {
+			cut: 'reconnects with a new token',
+			restart: 'the server restarts',
+			crash: 'the room worker fails',
+		}[ action ];
+		const title =
+			action === 'cut'
+				? `keeps every edit when ${ who === 'a' ? 'the leader' : 'a tab' } ${ what } at ${ phase }`
+				: `keeps every edit when ${ what } at ${ phase }, seen by ${
+						who === 'a' ? 'the leader' : 'a tab'
+				  }`;
+		test( title, async ( { browser, page } ) => {
+			const command = { cut: '', restart: WS_RESTART_COMMAND, crash: WS_CRASH_WORKER_COMMAND }[
+				action
+			];
+			test.skip( action !== 'cut' && ! command, `Set the command to ${ action } the server.` );
+			const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+			const target = who === 'a' ? a : b;
+			// The phase lasts long enough for the failure to land in it.
+			const slow = {
+				hold: [ 'out', 'held' ],
+				rebuild: [ 'out', 'rebuilt' ],
+				replace: [ 'in', 'replace' ],
+			}[ phase ];
+			target.tap.latency = ( direction, kind ) =>
+				direction === slow[ 0 ] && kind === slow[ 1 ] ? 1500 : 0;
+			let done: Promise< void > | null = null;
+			target.tap.onEvent = ( direction, kind ) => {
+				if ( direction === 'in' && kind === phase && ! done ) {
+					done = action === 'cut' ? cutConnection( target ) : run( command as string );
+				}
+			};
+			const typing = typeTokens( b, 'Beta paragraph.', 'bw', 100 );
+			await b.page.waitForTimeout( 300 );
+			await churn( a, 0, 400 );
+			await expect.poll( () => done !== null, { timeout: ROTATION_WAIT_MS } ).toBe( true );
+			await done;
+			target.tap.onEvent = undefined;
+			target.tap.latency = undefined;
+			await typing;
+			await b.page.keyboard.type( ' and after it', { delay: 20 } );
+
+			const content = await expectSameContent( [ a, b ] );
+			expectEachTokenOnce( content, 'bw', 100 );
+			expect( occurrences( content, 'and after it' ) ).toBe( 1 );
+			expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+			expect( occurrences( content, 'Beta paragraph.' ) ).toBe( 1 );
+			for ( const tab of [ a, b ] ) {
+				await expectNoDisconnectNotice( tab );
+			}
+			// A new tab loads what the server has.
+			const fresh = await openEditor( 'fresh', a.context, postId );
+			expect( await expectSameContent( [ a, b, fresh ] ) ).toBe( content );
+		} );
+	}
+
+	test( 'releases everyone when the leader tab is frozen, and the leader catches up', async ( {
+		browser,
+		page,
+	} ) => {
+		const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+		// A frozen or sleeping tab runs no script, and its socket stays open.
+		// A long task in the page does the same: the tab's messages wait.
+		let frozen: Promise< unknown > | null = null;
+		// The page gets `hold` while it is frozen.
+		a.tap.latency = ( direction, kind ) => ( direction === 'in' && kind === 'hold' ? 1000 : 0 );
+		a.tap.onEvent = ( direction, kind ) => {
+			if ( direction === 'in' && kind === 'hold' && ! frozen ) {
+				frozen = a.page
+					.evaluate( () => {
+						const end = Date.now() + 14_000;
+						while ( Date.now() < end ) {
+							// Freeze the page.
+						}
+					} )
+					.catch( () => {} );
+			}
+		};
+		await churn( a, 0, 400 );
+		await expect.poll( () => frozen !== null, { timeout: ROTATION_WAIT_MS } ).toBe( true );
+		await typeTokens( b, 'Beta paragraph.', 'bw', 30 );
+		await waitForEvent( b, 'in', 'release', 20_000 );
+		await typeTokens( b, 'Beta paragraph.', 'xw', 10 );
+		await frozen;
+		a.tap.onEvent = undefined;
+		a.tap.latency = undefined;
+		expect( count( b.tap, 'in', 'replace' ) ).toBe( 0 );
+
+		const content = await expectSameContent( [ a, b ] );
+		expectEachTokenOnce( content, 'bw', 30 );
+		expectEachTokenOnce( content, 'xw', 10 );
+		await clickParagraph( a, 'Churned paragraph.' );
+		await a.page.keyboard.type( ' A is back' );
+		expect( occurrences( await expectSameContent( [ a, b ] ), 'A is back' ) ).toBe( 1 );
+		for ( const tab of [ a, b ] ) {
+			await expectNoDisconnectNotice( tab );
+		}
+	} );
+
+	test( 'keeps every edit with slow and uneven connections', async ( { browser, page } ) => {
+		const all = await openTabs( browser, page, 3 );
+		const [ a, b, c ] = all as [ Tab, Tab, Tab ];
+		let seed = 7;
+		const jitter = () => {
+			seed = ( seed * 1103515245 + 12345 ) % 2147483648;
+			return 50 + ( seed % 350 );
+		};
+		all.forEach( tab => {
+			tab.tap.latency = jitter;
+		} );
+		const typing = Promise.all( [
+			typeTokens( b, 'Beta paragraph.', 'bw', 80 ),
+			typeTokens( c, 'Gamma paragraph.', 'cw', 80 ),
+		] );
+		await churn( a, 0, 400 );
+		await typing;
+		await Promise.all( all.map( tab => waitForEvent( tab, 'in', 'replace' ) ) );
+		const content = await expectSameContent( all );
+		expectEachTokenOnce( content, 'bw', 80 );
+		expectEachTokenOnce( content, 'cw', 80 );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		for ( const tab of all ) {
+			await expectNoDisconnectNotice( tab );
+		}
+	} );
+
+	for ( const phase of [ 'hold', 'replace' ] ) {
+		test( `saves the post during a rotation, at ${ phase }`, async ( { browser, page } ) => {
+			const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+			let saved: Promise< void > | null = null;
+			b.tap.onEvent = ( direction, kind ) => {
+				if ( direction === 'in' && kind === phase && ! saved ) {
+					// Through the store: the Save button would take the focus from the paragraph.
+					saved = savePost( b );
+				}
+			};
+			const typing = typeTokens( b, 'Beta paragraph.', 'bw', 60 );
+			await churn( a, 0, 400 );
+			await expect.poll( () => saved !== null, { timeout: ROTATION_WAIT_MS } ).toBe( true );
+			await saved;
+			await typing;
+			b.tap.onEvent = undefined;
+			await waitForEvent( b, 'in', 'replace' );
+			const content = await expectSameContent( [ a, b ] );
+			expectEachTokenOnce( content, 'bw', 60 );
+
+			// Save again, close every tab, and open the post again.
+			await a.editor.saveDraft();
+			await expect
+				.poll( () => readPersistedDoc( postId )?.generation, { timeout: 15_000 } )
+				.toBe( 1 );
+			await b.context.close();
+			tabs.splice( tabs.indexOf( b ), 1 );
+			await a.page.close();
+			const reopened = await openEditor( 'reopened', page.context(), postId );
+			expect( await expectSameContent( [ reopened ] ) ).toBe( content );
+		} );
+	}
+
+	test( 'rotates again and again while the document grows', async ( { browser, page } ) => {
+		const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+		const typing = typeTokens( b, 'Beta paragraph.', 'bw', 250, 25 );
+		for ( let round = 1; round <= 3; round++ ) {
+			await churn( a, 0, 400 );
+			await expect
+				.poll( () => count( a.tap, 'in', 'replace' ), { timeout: ROTATION_WAIT_MS } )
+				.toBe( round );
+			await appendParagraphs( a, [ `Round ${ round } ${ 'grow '.repeat( 200 ) }` ] );
+			// The cooldown.
+			await a.page.waitForTimeout( 5500 );
+		}
+		await typing;
+		const content = await expectSameContent( [ a, b ] );
+		expectEachTokenOnce( content, 'bw', 250 );
+		for ( let round = 1; round <= 3; round++ ) {
+			expect( occurrences( content, `Round ${ round } ` ) ).toBe( 1 );
+		}
+		await a.editor.saveDraft();
+		await expect
+			.poll( () => readPersistedDoc( postId )?.generation, { timeout: 15_000 } )
+			.toBe( 3 );
+	} );
+
+	test( 'rotates a document over 1 MiB', async ( { browser, page } ) => {
+		const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+		await appendParagraphs(
+			a,
+			Array.from( { length: 600 }, ( _, index ) => `Large ${ index } ${ 'x'.repeat( 2000 ) }` )
+		);
+		await expectSameContent( [ a, b ] );
+		const typing = typeTokens( b, 'Beta paragraph.', 'bw', 60 );
+		await churn( a, 0, 400 );
+		await typing;
+		await Promise.all( [ a, b ].map( tab => waitForEvent( tab, 'in', 'replace' ) ) );
+		const content = await expectSameContent( [ a, b ] );
+		expect( content.length ).toBeGreaterThan( 1024 * 1024 );
+		expectEachTokenOnce( content, 'bw', 60 );
+		for ( let index = 0; index < 600; index++ ) {
+			expect( content.match( tokenPattern( `Large ${ index }` ) )?.length ?? 0 ).toBe( 1 );
+		}
+		for ( const tab of [ a, b ] ) {
+			await expectNoDisconnectNotice( tab );
+		}
+	} );
+
+	test( 'rotates two posts at once on the same worker', async ( {
+		browser,
+		page,
+		requestUtils,
+	} ) => {
+		const other = await requestUtils.createPost( {
+			date_gmt: new Date().toISOString(),
+			title: 'Other',
+			status: 'draft',
+			content:
+				'<!-- wp:paragraph --><p>Other alpha.</p><!-- /wp:paragraph --><!-- wp:paragraph --><p>Other beta.</p><!-- /wp:paragraph -->',
+		} );
+		const bContext = await login( browser, 'editor-b', password );
+		const first = [
+			await openEditor( 'admin-1', page.context(), postId ),
+			await openEditor( 'b-1', bContext, postId ),
+		] as [ Tab, Tab ];
+		const second = [
+			await openEditor( 'admin-2', page.context(), other.id ),
+			await openEditor( 'b-2', bContext, other.id ),
+		] as [ Tab, Tab ];
+		tabs.push( first[ 1 ], second[ 1 ] );
+		const typing = Promise.all( [
+			typeTokens( first[ 1 ], 'Beta paragraph.', 'fw', 60 ),
+			typeTokens( second[ 1 ], 'Other beta.', 'sw', 60 ),
+		] );
+		await Promise.all( [ churn( first[ 0 ], 0, 400 ), churn( second[ 0 ], 0, 400 ) ] );
+		await typing;
+		await Promise.all( [ ...first, ...second ].map( tab => waitForEvent( tab, 'in', 'replace' ) ) );
+		const one = await expectSameContent( first );
+		const two = await expectSameContent( second );
+		expectEachTokenOnce( one, 'fw', 60 );
+		expectEachTokenOnce( two, 'sw', 60 );
+		expect( one ).not.toContain( 'sw0' );
+		expect( two ).not.toContain( 'fw0' );
+		expect( occurrences( one, 'Beta paragraph.' ) ).toBe( 1 );
+		expect( occurrences( two, 'Other beta.' ) ).toBe( 1 );
+		expect( occurrences( one, 'Churned paragraph.' ) ).toBe( 1 );
+		expect( occurrences( two, 'Churned paragraph.' ) ).toBe( 1 );
+	} );
+	test( 'releases the old documents of a tab after rotations', async ( { page } ) => {
+		// Four rotations, each after a large history.
+		test.setTimeout( 300_000 );
+		const a = await openEditor( 'admin', page.context(), postId );
+		const cdp = await a.context.newCDPSession( a.page );
+		const heap = async () => {
+			await cdp.send( 'HeapProfiler.collectGarbage' );
+			await cdp.send( 'HeapProfiler.collectGarbage' );
+			return ( await cdp.send( 'Runtime.getHeapUsage' ) ).usedSize;
+		};
+		const sizes: number[] = [];
+		for ( let round = 1; round <= 4; round++ ) {
+			// Each round leaves a large history, which a rotation removes. The
+			// server rotates only once the document doubled since the size it
+			// measured after the last rotation, so churn until one more comes.
+			const before = count( a.tap, 'in', 'replace' );
+			for ( let chunk = 0; chunk < 12 && count( a.tap, 'in', 'replace' ) === before; chunk++ ) {
+				await churn( a, round % 3, 500 );
+				await a.page.waitForTimeout( 1000 );
+			}
+			await expect
+				.poll( () => count( a.tap, 'in', 'replace' ), { timeout: ROTATION_WAIT_MS } )
+				.toBeGreaterThan( before );
+			await a.page.waitForTimeout( 6000 );
+			sizes.push( await heap() );
+		}
+		// eslint-disable-next-line no-console
+		console.log(
+			`heap after each rotation (MB): ${ sizes
+				.map( size => ( size / 1048576 ).toFixed( 1 ) )
+				.join( ', ' ) }`
+		);
+		// Each round's history is several MB in memory. A tab that kept its old
+		// documents would grow by that much with each rotation.
+		expect( ( sizes[ 3 ] as number ) - ( sizes[ 1 ] as number ) ).toBeLessThan( 4 * 1048576 );
+	} );
+
+	// Baselines without a rotation, for the stress tests above. Run them with a
+	// server whose rotation threshold cannot be reached.
+	test.describe( 'baseline', () => {
+		test.skip( ! process.env.BASELINE, 'Set BASELINE to run the baselines.' );
+
+		test( 'baseline: five users typing, with a paste and a bulk delete', async ( {
+			browser,
+			page,
+		} ) => {
+			const all = await openTabs( browser, page, 5 );
+			const [ a, ...typists ] = all as [ Tab, ...Tab[] ];
+			const prefixes = [ 'bw', 'cw', 'dw', 'ew' ];
+			await appendParagraphs( a, [
+				...prefixes.map( prefix => `Para ${ prefix }.` ),
+				...Array.from( { length: 20 }, ( _, index ) => `Doomed ${ index }.` ),
+			] );
+			await expectSameContent( all );
+			const typing = Promise.all(
+				typists.map( ( tab, index ) =>
+					typeTokens( tab, `Para ${ prefixes[ index ] }.`, prefixes[ index ] as string, 120 )
+				)
+			);
+			await a.page.waitForTimeout( 1500 );
+			await churn( a, 0, 400 );
+			await ( typists[ 2 ] as Tab ).page.evaluate(
+				html => {
+					const { dispatch, select } = ( window as any ).wp.data;
+					const blocks = ( window as any ).wp.blocks.pasteHandler( { HTML: html, mode: 'BLOCKS' } );
+					dispatch( 'core/block-editor' ).insertBlocks(
+						blocks,
+						select( 'core/block-editor' ).getBlockCount(),
+						undefined,
+						false
+					);
+				},
+				Array.from(
+					{ length: 150 },
+					( _, index ) => `<p>Pasted ${ index } ${ 'lorem '.repeat( 30 ) }</p>`
+				).join( '' )
+			);
+			await ( typists[ 3 ] as Tab ).page.evaluate( () => {
+				const { dispatch, select } = ( window as any ).wp.data;
+				const doomed = select( 'core/block-editor' )
+					.getBlocks()
+					.filter( ( block: any ) => String( block.attributes.content ).startsWith( 'Doomed' ) )
+					.map( ( block: any ) => block.clientId );
+				dispatch( 'core/block-editor' ).removeBlocks( doomed, false );
+			} );
+			await typing;
+			const content = await expectSameContent( all );
+			prefixes.forEach( prefix => expectEachTokenOnce( content, prefix, 120 ) );
+
+			// The same undo and redo storms, without a rotation.
+			const storms = Promise.all(
+				typists.map( async tab => {
+					for ( let step = 0; step < 15; step++ ) {
+						await tab.page.keyboard.press( 'ControlOrMeta+z' );
+						await tab.page.waitForTimeout( 60 );
+					}
+					for ( let step = 0; step < 15; step++ ) {
+						await tab.page.keyboard.press( 'ControlOrMeta+Shift+z' );
+						await tab.page.waitForTimeout( 60 );
+					}
+				} )
+			);
+			await churn( a, 0, 1500 );
+			await storms;
+			const after = await expectSameContent( all );
+			prefixes.forEach( prefix => expectEachTokenOnce( after, prefix, 120 ) );
+			expect( count( a.tap, 'in', 'hold' ) ).toBe( 0 );
+		} );
+
+		test( 'baseline: saving while typing', async ( { browser, page } ) => {
+			const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+			const typing = typeTokens( b, 'Beta paragraph.', 'bw', 60 );
+			await churn( a, 0, 400 );
+			await savePost( b );
+			await typing;
+			const content = await expectSameContent( [ a, b ] );
+			expectEachTokenOnce( content, 'bw', 60 );
+			expect( count( a.tap, 'in', 'hold' ) ).toBe( 0 );
+		} );
+
+		test( 'baseline: slow and uneven connections', async ( { browser, page } ) => {
+			const all = await openTabs( browser, page, 3 );
+			const [ a, b, c ] = all as [ Tab, Tab, Tab ];
+			let seed = 7;
+			all.forEach( tab => {
+				tab.tap.latency = () => {
+					seed = ( seed * 1103515245 + 12345 ) % 2147483648;
+					return 50 + ( seed % 350 );
+				};
+			} );
+			const typing = Promise.all( [
+				typeTokens( b, 'Beta paragraph.', 'bw', 80 ),
+				typeTokens( c, 'Gamma paragraph.', 'cw', 80 ),
+			] );
+			await churn( a, 0, 400 );
+			await typing;
+			const content = await expectSameContent( all );
+			expectEachTokenOnce( content, 'bw', 80 );
+			expectEachTokenOnce( content, 'cw', 80 );
+			expect( count( a.tap, 'in', 'hold' ) ).toBe( 0 );
+		} );
 	} );
 } );
