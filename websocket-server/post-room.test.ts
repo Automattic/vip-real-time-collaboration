@@ -868,6 +868,35 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( second.text(), 'Hello world' );
 	} );
 
+	it( 'sends no missed updates when nothing changed during the hold, and a deletion when one did', async () => {
+		const replaceOf = ( each: Client ) =>
+			each.received.find( message => message.kind === 'replace' ) as Extract<
+				ServerRotationMessage,
+				{ kind: 'replace' }
+			>;
+		const quiet = uniqueRoom();
+		const first = client( quiet );
+		const second = client( quiet );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( replaceOf( second ).missed, null );
+
+		// A deletion leaves the state vector as it was.
+		const busy = uniqueRoom();
+		const leader = client( busy );
+		const other = client( busy );
+		leader.type( 'Hello world' );
+		leader.churn( 200 );
+		settle();
+		await wait( 50 );
+		assert.ok( leader.inboxHas( 'hold' ) );
+		( leader.doc.getMap( 'document' ).get( 'content' ) as Y.Text ).delete( 5, 6 );
+		await run( 100 );
+		assert.ok( replaceOf( other ).missed );
+		assert.strictEqual( other.text(), 'Hello' );
+	} );
+
 	it( 'lets the previous document be collected after a rotation', async context => {
 		// As the server and the room workers do: y-websocket-server then
 		// deletes a document when its last connection leaves.

@@ -195,8 +195,8 @@ interface PostConnection {
 	socket: RoomWebSocket | null;
 	holdSent: boolean;
 	held: boolean;
-	/** The room's state vector when `hold` was sent, to send the missed updates on release. */
-	holdStateVector: Uint8Array | null;
+	/** The room's document when `hold` was sent, to send the updates that the client missed. */
+	holdSnapshot: Y.Snapshot | null;
 	/** The client said that it made edits while it was not synced. */
 	unsyncedEdits: boolean;
 	/** Updates that a bridging connection sent before its sync step 2. */
@@ -845,7 +845,7 @@ function sendHold( room: PostRoom, connection: PostConnection ): void {
 	}
 	connection.holdSent = true;
 	connection.held = false;
-	connection.holdStateVector = Y.encodeStateVector( currentDoc( room ) );
+	connection.holdSnapshot = Y.snapshot( currentDoc( room ) );
 	sendRotation( room, connection, { kind: 'hold', rotationId: rotation.id } );
 }
 
@@ -971,7 +971,7 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	for ( const connection of connections ) {
 		connection.holdSent = false;
 		connection.held = false;
-		connection.holdStateVector = null;
+		connection.holdSnapshot = null;
 		detach( connection );
 		connection.state = 'retired';
 		// It synced with the previous document, whatever it said before.
@@ -1018,12 +1018,15 @@ function missedUpdates(
 	connection: PostConnection
 ): Uint8Array | null {
 	// The leader gets every update while it holds.
-	if ( connection === rotation.leader || ! connection.holdStateVector ) {
+	if ( connection === rotation.leader || ! connection.holdSnapshot ) {
 		return null;
 	}
-	const missed = Y.encodeStateAsUpdate( doc, connection.holdStateVector );
-	// Two bytes encode an update without structs or deletions.
-	return missed.byteLength > 2 ? missed : null;
+	// An update always has the whole delete set. A deletion does not change
+	// the state vector, so compare the delete sets too.
+	if ( Y.equalSnapshots( connection.holdSnapshot, Y.snapshot( doc ) ) ) {
+		return null;
+	}
+	return Y.encodeStateAsUpdate( doc, Y.encodeStateVector( connection.holdSnapshot.sv ) );
 }
 
 function startBridge(
@@ -1063,20 +1066,15 @@ function abortRotation( room: PostRoom, reason: string ): void {
 		if ( ! connection.holdSent ) {
 			continue;
 		}
-		if (
-			connection.state === 'attached' &&
-			connection !== rotation.leader &&
-			connection.holdStateVector
-		) {
-			// The updates that the room held back from this connection.
-			const missed = Y.encodeStateAsUpdate( doc, connection.holdStateVector );
-			if ( missed.byteLength > 2 ) {
-				sendPayload( room, connection, encodeSyncUpdate( missed ) );
-			}
+		// The updates that the room held back from this connection.
+		const missed =
+			connection.state === 'attached' ? missedUpdates( doc, rotation, connection ) : null;
+		if ( missed ) {
+			sendPayload( room, connection, encodeSyncUpdate( missed ) );
 		}
 		connection.holdSent = false;
 		connection.held = false;
-		connection.holdStateVector = null;
+		connection.holdSnapshot = null;
 		if ( connection.state === 'attached' ) {
 			sendRotation( room, connection, { kind: 'release', rotationId: rotation.id } );
 		}
@@ -1386,7 +1384,7 @@ export function createPostRoomConnection(
 		socket: null,
 		holdSent: false,
 		held: false,
-		holdStateVector: null,
+		holdSnapshot: null,
 		unsyncedEdits: false,
 		bridgeBacklog: [],
 	};
