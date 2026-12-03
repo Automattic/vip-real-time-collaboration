@@ -6,6 +6,7 @@ import { addAction, hasAction } from '@wordpress/hooks';
 import { __ } from '@wordpress/i18n';
 import { WebsocketProvider, type WebsocketProviderOptions } from 'y-websocket';
 
+import { createRoomRotation } from '@/document-rotation';
 import { createSharedWebSocketAdapter } from '@/shared-websocket';
 import {
 	isDevelopment,
@@ -374,6 +375,9 @@ export function createWebSocketConnection(
 		connect: false,
 		// Every room on this page shares one physical WebSocket.
 		WebSocketPolyfill: createSharedWebSocketAdapter( serverUrl, dependencies.PhysicalWebSocket ),
+		// Tabs of one browser must sync through the server, which keeps them on
+		// the same document generation. See `document-rotation.ts`.
+		disableBc: true,
 	};
 
 	const config: WebSocketConnectionConfig = {
@@ -383,6 +387,8 @@ export function createWebSocketConnection(
 
 	return async function ( {
 		awareness,
+		documentRotation,
+		flushLocalUpdates,
 		objectType,
 		objectId,
 		ydoc,
@@ -426,11 +432,17 @@ export function createWebSocketConnection(
 			 * adding the blog ID to the room name as that won't be needed.
 			 */
 			const roomName = `site-${ BLOG_ID ?? 1 }/${ objectType }-${ objectId ?? 'collection' }`;
+			// Gutenberg offers rotation hooks for entities, not collections.
+			const rotation = createRoomRotation( ydoc, documentRotation, flushLocalUpdates );
 			const options = {
 				...config.options,
 				awareness,
+				WebSocketPolyfill: rotation.wrapWebSocketClass(
+					config.options?.WebSocketPolyfill ?? WebSocket
+				),
 			};
 			const provider = new WebsocketProvider( config.serverUrl, roomName, ydoc, options );
+			const cleanupRotation = rotation.attach( provider );
 			const retryState = { attempts: 0, eligible: true };
 			let connect: () => Promise< void > = async () => {};
 
@@ -565,6 +577,7 @@ export function createWebSocketConnection(
 				}
 				cleanupRoomClientLimit();
 				cleanupRoomPresence();
+				cleanupRotation();
 				provider.off( 'connection-close', handleConnectionClose );
 				provider.off( 'status', handleStatus );
 				provider.off( 'sync', handleSync );
@@ -616,6 +629,9 @@ export function createWebSocketConnection(
 
 			return {
 				destroy: disposeProvider,
+				// Tell Gutenberg that this provider coordinates rotations, only
+				// when Gutenberg offers the hooks.
+				supportsDocumentRotation: rotation.supported,
 				on: < K extends keyof ProviderEventMap >(
 					event: K,
 					callback: ( data: ProviderEventMap[ K ] ) => void

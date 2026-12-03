@@ -1,0 +1,647 @@
+import './test-env';
+
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
+import assert from 'node:assert';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+// y-protocols comes with @y/websocket-server, as the server uses it.
+// eslint-disable-next-line import/no-extraneous-dependencies
+import * as syncProtocol from 'y-protocols/sync';
+import * as Y from 'yjs';
+
+import {
+	deleteAllPostRoomsForTests,
+	getPostRoomDoc,
+	getPostRoomGeneration,
+	rotationSettings,
+	setRotationReporter,
+	type RotationRecord,
+} from './post-room';
+import { decodeMessage } from './protocol';
+import { localRoomBackend, type RoomConnection } from './room-backend';
+import {
+	CAPABILITY_ROTATION,
+	decodeServerRotationMessage,
+	encodeClientRotationMessage,
+	isRotationPayload,
+	type ServerRotationMessage,
+} from './rotation-protocol';
+
+const defaults = { ...rotationSettings };
+let roomCounter = 0;
+let records: RotationRecord[] = [];
+
+function uniqueRoom(): string {
+	roomCounter += 1;
+	return `site-1/postType/post-${ 1000 + roomCounter }`;
+}
+
+const wait = ( ms: number ) => new Promise( resolve => setTimeout( resolve, ms ) );
+
+function generationOf( doc: Y.Doc ): number | null {
+	if ( doc.store.clients.size === 0 ) {
+		return null;
+	}
+	const generation = doc.getMap( 'state' ).get( 'generation' );
+	return typeof generation === 'number' ? generation : 0;
+}
+
+/** What Gutenberg's `rebuildCrdtDoc` does for this test's schema. */
+function rebuild( doc: Y.Doc ): Uint8Array {
+	const target = new Y.Doc();
+	target.transact( () => {
+		const record = target.getMap( 'document' );
+		doc.getMap( 'document' ).forEach( ( value, key ) => {
+			if ( value instanceof Y.Text ) {
+				const text = new Y.Text();
+				text.applyDelta( value.toDelta() as Array< Record< string, unknown > > );
+				record.set( key, text );
+			} else {
+				record.set( key, value );
+			}
+		} );
+		const state = target.getMap( 'state' );
+		doc.getMap( 'state' ).forEach( ( value, key ) => state.set( key, value ) );
+		state.set( 'generation', ( generationOf( doc ) ?? 0 ) + 1 );
+	} );
+	return Y.encodeStateAsUpdateV2( target );
+}
+
+interface ClientOptions {
+	/** Send `hello`. Older clients do not. */
+	hello?: boolean;
+	capable?: boolean;
+	/** Ignore `rebuild` requests. */
+	ignoreRebuild?: boolean;
+	/** Answer `rebuild` with this update instead. */
+	rebuiltOverride?: ( doc: Y.Doc ) => Uint8Array;
+}
+
+/** An editor tab that talks to the room as the plugin's client does. */
+class Client {
+	public doc: Y.Doc;
+	public connection: RoomConnection | null = null;
+	public readonly received: ServerRotationMessage[] = [];
+	public closedByServer = false;
+	public holding = false;
+	private held: Array< () => void > = [];
+	private readonly inbox: Uint8Array[] = [];
+	private readonly onUpdate = ( update: Uint8Array, origin: unknown ) => {
+		if ( origin !== this ) {
+			this.send( syncMessage( 2, update ) );
+		}
+	};
+
+	public constructor(
+		private readonly room: string,
+		private readonly options: ClientOptions = {},
+		doc?: Y.Doc
+	) {
+		this.doc = doc ?? new Y.Doc();
+		this.connect();
+	}
+
+	public connect(): void {
+		this.doc.on( 'update', this.onUpdate );
+		this.closedByServer = false;
+		this.connection = localRoomBackend.createConnection( this.room, {
+			send: ( frame, callback ) => {
+				const message = decodeMessage( frame.data );
+				if ( message.type === 'data' ) {
+					this.inbox.push( message.payload.slice() );
+				}
+				callback?.();
+			},
+			onClose: () => {
+				this.closedByServer = true;
+				this.connection = null;
+			},
+			pause: () => undefined,
+			resume: () => undefined,
+		} );
+		this.connection.open();
+		if ( this.options.hello !== false ) {
+			this.sendHello();
+		}
+		const encoder = encoding.createEncoder();
+		encoding.writeVarUint( encoder, 0 );
+		syncProtocol.writeSyncStep1( encoder, this.doc );
+		this.send( encoding.toUint8Array( encoder ) );
+	}
+
+	public sendHello(): void {
+		this.send(
+			encodeClientRotationMessage( {
+				kind: 'hello',
+				capabilities: this.options.capable === false ? 0 : CAPABILITY_ROTATION,
+				generation: generationOf( this.doc ),
+			} )
+		);
+	}
+
+	public disconnect(): void {
+		this.doc.off( 'update', this.onUpdate );
+		this.connection?.close();
+		this.connection = null;
+	}
+
+	public send( payload: Uint8Array ): void {
+		this.connection?.receive( payload );
+	}
+
+	/** Edit the text, or hold the edit while holding. */
+	public type( text: string ): void {
+		const edit = () =>
+			this.doc.transact( () => {
+				const record = this.doc.getMap( 'document' );
+				let content = record.get( 'content' ) as Y.Text | undefined;
+				if ( ! content ) {
+					content = new Y.Text();
+					record.set( 'content', content );
+				}
+				content.insert( content.length, text );
+			} );
+		if ( this.holding ) {
+			this.held.push( edit );
+		} else {
+			edit();
+		}
+	}
+
+	/** Make many small edits at different places, to grow the history. */
+	public churn( rounds: number ): void {
+		for ( let round = 0; round < rounds; round++ ) {
+			this.doc.transact( () => {
+				const record = this.doc.getMap( 'document' );
+				let churn = record.get( 'churn' ) as Y.Text | undefined;
+				if ( ! churn ) {
+					churn = new Y.Text();
+					record.set( 'churn', churn );
+				}
+				churn.insert( ( round * 7 ) % Math.max( 1, churn.length ), `r${ round }` );
+				if ( churn.length > 20 ) {
+					churn.delete( ( round * 3 ) % 10, 2 );
+				}
+			} );
+		}
+	}
+
+	public text(): string {
+		const content: unknown = this.doc.getMap( 'document' ).get( 'content' );
+		return content instanceof Y.Text ? content.toJSON() : '';
+	}
+
+	/** Handle the messages that the server sent. Returns whether there were any. */
+	public process(): boolean {
+		let any = false;
+		while ( this.inbox.length > 0 ) {
+			any = true;
+			const payload = this.inbox.shift() as Uint8Array;
+			if ( isRotationPayload( payload ) ) {
+				this.handleRotation( decodeServerRotationMessage( payload ) );
+				continue;
+			}
+			const decoder = decoding.createDecoder( payload );
+			if ( decoding.readVarUint( decoder ) !== 0 ) {
+				continue;
+			}
+			const encoder = encoding.createEncoder();
+			encoding.writeVarUint( encoder, 0 );
+			syncProtocol.readSyncMessage( decoder, encoder, this.doc, this );
+			if ( encoding.length( encoder ) > 1 ) {
+				this.send( encoding.toUint8Array( encoder ) );
+			}
+		}
+		return any;
+	}
+
+	private applyHeld(): void {
+		this.holding = false;
+		this.held.splice( 0 ).forEach( edit => edit() );
+	}
+
+	private handleRotation( message: ServerRotationMessage ): void {
+		this.received.push( message );
+		switch ( message.kind ) {
+			case 'hold':
+				this.holding = true;
+				this.send(
+					encodeClientRotationMessage( { kind: 'held', rotationId: message.rotationId } )
+				);
+				return;
+			case 'rebuild':
+				if ( this.options.ignoreRebuild ) {
+					return;
+				}
+				this.send(
+					encodeClientRotationMessage( {
+						kind: 'rebuilt',
+						rotationId: message.rotationId,
+						update: this.options.rebuiltOverride?.( this.doc ) ?? rebuild( this.doc ),
+					} )
+				);
+				return;
+			case 'replace': {
+				this.disconnect();
+				const doc = new Y.Doc();
+				Y.applyUpdateV2( doc, message.update );
+				this.doc = doc;
+				this.connect();
+				this.applyHeld();
+				return;
+			}
+			case 'release':
+				this.applyHeld();
+		}
+	}
+}
+
+function syncMessage( type: number, payload: Uint8Array ): Uint8Array {
+	const encoder = encoding.createEncoder();
+	encoding.writeVarUint( encoder, 0 );
+	encoding.writeVarUint( encoder, type );
+	encoding.writeVarUint8Array( encoder, payload );
+	return encoding.toUint8Array( encoder );
+}
+
+const clients = new Set< Client >();
+
+function client( room: string, options?: ClientOptions, doc?: Y.Doc ): Client {
+	const created = new Client( room, options, doc );
+	clients.add( created );
+	return created;
+}
+
+/** Deliver messages until every client is quiet. */
+function settle(): void {
+	for ( let round = 0; round < 100; round++ ) {
+		let any = false;
+		for ( const each of clients ) {
+			any = each.process() || any;
+		}
+		if ( ! any ) {
+			return;
+		}
+	}
+	throw new Error( 'Clients did not settle' );
+}
+
+/** Wait for timers, delivering messages meanwhile. */
+async function run( ms: number ): Promise< void > {
+	const end = Date.now() + ms;
+	do {
+		settle();
+		// eslint-disable-next-line no-await-in-loop -- Each round waits for the server's timers.
+		await wait( 5 );
+	} while ( Date.now() < end );
+	settle();
+}
+
+describe( 'post room document rotation', () => {
+	beforeEach( () => {
+		Object.assign( rotationSettings, {
+			thresholdBytes: 2000,
+			cooldownMs: 0,
+			timeoutMs: 200,
+			checkDebounceMs: 10,
+			checkMaxWaitMs: 20,
+		} );
+		records = [];
+		setRotationReporter( record => records.push( record ) );
+	} );
+
+	afterEach( () => {
+		for ( const each of clients ) {
+			each.disconnect();
+		}
+		clients.clear();
+		deleteAllPostRoomsForTests();
+		Object.assign( rotationSettings, defaults );
+		setRotationReporter( () => undefined );
+	} );
+
+	it( 'rotates a room past the threshold and keeps every edit', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		settle();
+		first.type( 'Hello' );
+		settle();
+		second.type( ' world' );
+		first.churn( 200 );
+		settle();
+		const before = Y.encodeStateAsUpdate( getPostRoomDoc( room ) as Y.Doc ).byteLength;
+
+		await run( 100 );
+
+		assert.deepStrictEqual(
+			records.map( record => record.outcome ),
+			[ 'rotated' ]
+		);
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		assert.strictEqual( generationOf( first.doc ), 1 );
+		assert.strictEqual( generationOf( second.doc ), 1 );
+		assert.strictEqual( first.text(), 'Hello world' );
+		assert.strictEqual( second.text(), 'Hello world' );
+		const after = Y.encodeStateAsUpdate( getPostRoomDoc( room ) as Y.Doc ).byteLength;
+		assert.ok( after < before / 4, `${ after } should be much smaller than ${ before }` );
+
+		// Edits after the rotation reach the other client.
+		second.type( '!' );
+		settle();
+		assert.strictEqual( first.text(), 'Hello world!' );
+	} );
+
+	it( 'never rotates a room below the threshold', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		client( room );
+		first.churn( 5 );
+		await run( 100 );
+		assert.deepStrictEqual( records, [] );
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+	} );
+
+	it( 'skips a room with a client that cannot rotate', async () => {
+		for ( const options of [ { hello: false }, { capable: false } ] ) {
+			records = [];
+			const room = uniqueRoom();
+			const first = client( room );
+			const older = client( room, options );
+			settle();
+			first.churn( 200 );
+			// eslint-disable-next-line no-await-in-loop -- The cases run one after another.
+			await run( 100 );
+
+			assert.deepStrictEqual(
+				records.map( record => [ record.outcome, record.reason ] ),
+				[ [ 'skipped', 'client_without_rotation' ] ]
+			);
+			assert.strictEqual( first.received.length, 0 );
+			assert.strictEqual( older.received.length, 0 );
+			assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+		}
+	} );
+
+	it( 'releases everyone when the leader leaves during the rotation', async () => {
+		const room = uniqueRoom();
+		const leader = client( room, { ignoreRebuild: true } );
+		const other = client( room );
+		leader.type( '' );
+		settle();
+		leader.churn( 200 );
+		await run( 30 );
+		assert.ok( other.holding );
+
+		// An edit while holding, and one from the leader that the other
+		// client does not get until the rotation ends.
+		other.type( 'kept' );
+		// Gutenberg applies the leader's held edits before a remote change.
+		// The server does not forward them to the held client.
+		( leader.doc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 0, 'from leader ' );
+		settle();
+		assert.strictEqual( other.text(), '' );
+		leader.disconnect();
+		clients.delete( leader );
+		settle();
+
+		assert.deepStrictEqual(
+			records.map( record => [ record.outcome, record.reason ] ),
+			[ [ 'aborted', 'leader_left' ] ]
+		);
+		assert.strictEqual( other.holding, false );
+		assert.strictEqual( other.text(), 'from leader kept' );
+		assert.strictEqual(
+			( getPostRoomDoc( room ) as Y.Doc ).getMap( 'document' ).get( 'content' )?.toString(),
+			'from leader kept'
+		);
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+	} );
+
+	it( 'releases everyone when the rotation times out', async () => {
+		const room = uniqueRoom();
+		const leader = client( room, { ignoreRebuild: true } );
+		const other = client( room );
+		leader.type( '' );
+		settle();
+		leader.churn( 200 );
+		await run( 30 );
+		leader.type( 'a' );
+		other.type( 'b' );
+		await run( 300 );
+
+		assert.deepStrictEqual(
+			records.map( record => [ record.outcome, record.reason ] ),
+			[ [ 'aborted', 'timeout' ] ]
+		);
+		assert.strictEqual( leader.holding, false );
+		assert.strictEqual( other.holding, false );
+		assert.strictEqual( leader.text(), other.text() );
+		assert.strictEqual( leader.text().length, 2 );
+	} );
+
+	it( 'refuses a rebuilt document with different content', async () => {
+		const room = uniqueRoom();
+		const leader = client( room, {
+			rebuiltOverride: doc => {
+				const forged = new Y.Doc();
+				Y.applyUpdateV2( forged, rebuild( doc ) );
+				( forged.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 0, 'forged ' );
+				return Y.encodeStateAsUpdateV2( forged );
+			},
+		} );
+		const other = client( room );
+		settle();
+		leader.type( 'real' );
+		leader.churn( 200 );
+		await run( 100 );
+
+		assert.deepStrictEqual(
+			records.map( record => [ record.outcome, record.reason ] ),
+			[ [ 'aborted', 'content_mismatch' ] ]
+		);
+		assert.ok( ! other.received.some( message => message.kind === 'replace' ) );
+		assert.strictEqual( other.text(), 'real' );
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+	} );
+
+	it( 'refuses a rebuilt document with the wrong generation', async () => {
+		const room = uniqueRoom();
+		const leader = client( room, {
+			rebuiltOverride: doc => {
+				const forged = new Y.Doc();
+				Y.applyUpdateV2( forged, rebuild( doc ) );
+				forged.getMap( 'state' ).set( 'generation', 7 );
+				return Y.encodeStateAsUpdateV2( forged );
+			},
+		} );
+		client( room );
+		settle();
+		leader.churn( 200 );
+		await run( 100 );
+		assert.deepStrictEqual(
+			records.map( record => [ record.outcome, record.reason ] ),
+			[ [ 'aborted', 'wrong_generation' ] ]
+		);
+	} );
+
+	it( 'ignores a rebuilt document from a client that is not the leader', async () => {
+		const room = uniqueRoom();
+		const leader = client( room, { ignoreRebuild: true } );
+		const other = client( room );
+		settle();
+		leader.churn( 200 );
+		await run( 30 );
+		const rotationId = (
+			other.received.find( message => message.kind === 'hold' ) as { rotationId: number }
+		 ).rotationId;
+		const forged = new Y.Doc();
+		Y.applyUpdateV2( forged, rebuild( other.doc ) );
+		other.send(
+			encodeClientRotationMessage( {
+				kind: 'rebuilt',
+				rotationId,
+				update: Y.encodeStateAsUpdateV2( forged ),
+			} )
+		);
+		settle();
+
+		assert.ok( ! leader.received.some( message => message.kind === 'replace' ) );
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+		await run( 300 );
+		assert.deepStrictEqual(
+			records.map( record => [ record.outcome, record.reason ] ),
+			[ [ 'aborted', 'timeout' ] ]
+		);
+	} );
+
+	it( 'closes a connection that sends a malformed rotation message', () => {
+		const room = uniqueRoom();
+		for ( const payload of [
+			// Unknown kind.
+			Uint8Array.of( 20, 9 ),
+			// Unknown capability.
+			Uint8Array.of( 20, 0, 6, 1 ),
+			// Trailing bytes.
+			Uint8Array.of( 20, 1, 5, 0 ),
+			// Rotation ID 0.
+			Uint8Array.of( 20, 1, 0 ),
+			// Truncated update.
+			Uint8Array.of( 20, 2, 1, 10, 1, 2 ),
+		] ) {
+			const target = client( room );
+			settle();
+			target.send( payload );
+			assert.strictEqual( target.closedByServer, true, `payload ${ payload.join( ',' ) }` );
+		}
+	} );
+
+	it( 'ignores rotation answers for another rotation', () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		settle();
+		first.send( encodeClientRotationMessage( { kind: 'held', rotationId: 99 } ) );
+		first.send(
+			encodeClientRotationMessage( {
+				kind: 'rebuilt',
+				rotationId: 99,
+				update: rebuild( first.doc ),
+			} )
+		);
+		first.send( encodeClientRotationMessage( { kind: 'abort', rotationId: 99 } ) );
+		settle();
+		assert.strictEqual( first.closedByServer, false );
+		assert.deepStrictEqual( records, [] );
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+	} );
+
+	it( 'gives a stale client the current document instead of merging its copy', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		settle();
+		// A copy of the document before the rotation.
+		const staleDoc = new Y.Doc();
+		Y.applyUpdate( staleDoc, Y.encodeStateAsUpdate( first.doc ) );
+
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+
+		const stale = client( room, {}, staleDoc );
+		settle();
+		assert.deepStrictEqual(
+			stale.received.map( message => message.kind ),
+			[ 'replace' ]
+		);
+		assert.strictEqual( generationOf( stale.doc ), 1 );
+		assert.strictEqual( stale.text(), 'Hello' );
+		assert.strictEqual( first.text(), 'Hello' );
+		assert.strictEqual(
+			( getPostRoomDoc( room ) as Y.Doc ).getMap( 'document' ).get( 'content' )?.toString(),
+			'Hello'
+		);
+	} );
+
+	it( 'rejects a client of unknown generation in a rotated room', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+
+		const older = client( room, { hello: false }, new Y.Doc() );
+		settle();
+		assert.strictEqual( older.closedByServer, true );
+		assert.strictEqual( first.text(), 'Hello' );
+	} );
+
+	it( 'moves the room to a newer generation that arrives after an older one', () => {
+		const room = uniqueRoom();
+		// The server restarted, and a tab with the old document arrived first.
+		const oldDoc = new Y.Doc();
+		oldDoc.getMap( 'document' ).set( 'content', new Y.Text( 'old' ) );
+		const oldTab = client( room, {}, oldDoc );
+		settle();
+		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
+
+		const newDoc = new Y.Doc();
+		Y.applyUpdateV2( newDoc, rebuild( oldDoc ) );
+		( newDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 3, ' and new' );
+		const newTab = client( room, {}, newDoc );
+		settle();
+
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		assert.strictEqual( oldTab.closedByServer, true );
+		assert.strictEqual( newTab.text(), 'old and new' );
+
+		// The old tab subscribes again and gets the newer document.
+		clients.delete( oldTab );
+		const returning = client( room, {}, oldDoc );
+		settle();
+		assert.strictEqual( generationOf( returning.doc ), 1 );
+		assert.strictEqual( returning.text(), 'old and new' );
+		assert.strictEqual(
+			( getPostRoomDoc( room ) as Y.Doc ).getMap( 'document' ).get( 'content' )?.toString(),
+			'old and new'
+		);
+	} );
+
+	it( 'waits for the cooldown after a failed attempt', async () => {
+		rotationSettings.cooldownMs = 400;
+		const room = uniqueRoom();
+		const leader = client( room, { ignoreRebuild: true } );
+		client( room );
+		settle();
+		leader.churn( 200 );
+		await run( 300 );
+		assert.deepStrictEqual(
+			records.map( record => record.outcome ),
+			[ 'aborted' ]
+		);
+		leader.churn( 50 );
+		await run( 150 );
+		assert.strictEqual( records.length, 1 );
+	} );
+} );

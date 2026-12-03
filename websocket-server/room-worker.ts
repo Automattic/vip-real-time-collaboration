@@ -8,6 +8,7 @@ import { setPersistence } from '@y/websocket-server/utils';
 import { parentPort } from 'node:worker_threads';
 
 import { NoopPersistenceProvider } from './noop-persistence-provider';
+import { setRotationReporter, type RotationRecord } from './post-room';
 import {
 	localRoomBackend,
 	type RoomConnection,
@@ -30,6 +31,8 @@ export interface RoomWorkerReply {
 	sends: Array< [ id: number, frame: RoomFrame ] >;
 	/** Connections that the room closed without a `close` request. */
 	closed: number[];
+	/** Rotations that ended, for metrics. */
+	rotations?: RotationRecord[];
 }
 
 if ( ! parentPort ) {
@@ -38,10 +41,15 @@ if ( ! parentPort ) {
 const port = parentPort;
 
 setPersistence( new NoopPersistenceProvider() );
+setRotationReporter( record => {
+	rotations.push( record );
+	scheduleFlush();
+} );
 
 const connections = new Map< number, RoomConnection >();
 let sends: RoomWorkerReply[ 'sends' ] = [];
 let closed: number[] = [];
+let rotations: RotationRecord[] = [];
 let handlingRequest = false;
 let flushScheduled = false;
 
@@ -49,10 +57,14 @@ let flushScheduled = false;
 // `postMessage` call copies an object that appears many times only once, so
 // each reply carries all output of its request.
 function flush( done?: RoomWorkResult ): void {
-	if ( ! done && sends.length === 0 && closed.length === 0 ) {
+	if ( ! done && sends.length === 0 && closed.length === 0 && rotations.length === 0 ) {
 		return;
 	}
 	const reply: RoomWorkerReply = { done, sends, closed };
+	if ( rotations.length > 0 ) {
+		reply.rotations = rotations;
+		rotations = [];
+	}
 	sends = [];
 	closed = [];
 	port.postMessage( reply );

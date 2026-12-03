@@ -1,0 +1,284 @@
+/**
+ * Client side of document rotation. See `websocket-server/post-room.ts` for
+ * the handshake and `websocket-server/rotation-protocol.ts` for the messages.
+ *
+ * Gutenberg offers `documentRotation` hooks to a provider when it can hold,
+ * rebuild and replace an entity's document. This module answers the server's
+ * rotation messages with those hooks, and tells the server, before any other
+ * message of a connection, whether this client can rotate and which
+ * generation its document has.
+ */
+
+import * as decoding from 'lib0/decoding';
+
+import {
+	CAPABILITY_ROTATION,
+	MAX_ROTATION_UPDATE_BYTES,
+	ROTATION_MESSAGE_TYPE,
+	encodeClientRotationMessage,
+	readServerRotationMessage,
+	type ClientRotationMessage,
+	type ServerRotationMessage,
+} from '../websocket-server/rotation-protocol';
+import { Logger } from '@/utilities/logger';
+
+import type { WebsocketProvider } from 'y-websocket';
+import type * as Y from 'yjs';
+
+/** The rotation hooks of Gutenberg's sync manager. Older versions do not have them. */
+export interface DocumentRotation {
+	hold: ( onBreak?: () => void ) => void;
+	release: () => void;
+	rebuild: () => Uint8Array;
+	replace: ( update: Uint8Array ) => Promise< void >;
+}
+
+const STATE_MAP_KEY = 'state';
+const GENERATION_KEY = 'generation';
+const MESSAGE_SYNC = 0;
+const SYNC_STEP_1 = 0;
+
+/**
+ * A client that holds longer than this releases on its own. The server gives
+ * up on a rotation sooner, so this only matters when the server is gone.
+ */
+const CLIENT_HOLD_TIMEOUT_MS = 30_000;
+
+const logger = new Logger( 'document-rotation' );
+
+type MessageHandler = (
+	encoder: unknown,
+	decoder: decoding.Decoder,
+	provider: WebsocketProvider,
+	emitSynced: boolean,
+	messageType: number
+) => void;
+
+/** The generation of a document, or null when it is still empty. */
+export function readGeneration( ydoc: Y.Doc ): number | null {
+	if ( ydoc.store.clients.size === 0 ) {
+		return null;
+	}
+	const generation = ydoc.getMap( STATE_MAP_KEY ).get( GENERATION_KEY );
+	return 'number' === typeof generation && Number.isInteger( generation ) && generation >= 0
+		? generation
+		: 0;
+}
+
+export interface RoomRotation {
+	/** Whether the provider can tell Gutenberg it supports rotation. */
+	supported: boolean;
+	/** Wrap the provider's WebSocket class so that each connection starts with `hello`. */
+	wrapWebSocketClass: ( Base: typeof WebSocket ) => typeof WebSocket;
+	/** Handle rotation messages of this provider. Returns a cleanup function. */
+	attach: ( provider: WebsocketProvider ) => () => void;
+}
+
+export function createRoomRotation(
+	ydoc: Y.Doc,
+	documentRotation: DocumentRotation | undefined,
+	flushLocalUpdates: ( () => void ) | undefined
+): RoomRotation {
+	// Set when a replacement failed. The client then tells the server that it
+	// cannot rotate, so that the server does not send it again.
+	let rotationFailed = false;
+	// What each connection last told the server.
+	const declared = new WeakMap< object, string >();
+	let active: { id: number; timer: ReturnType< typeof setTimeout > } | null = null;
+	let currentProvider: WebsocketProvider | null = null;
+
+	function helloFor( socket: object ): Uint8Array | null {
+		const capabilities = documentRotation && ! rotationFailed ? CAPABILITY_ROTATION : 0;
+		const generation = readGeneration( ydoc );
+		const key = `${ capabilities }:${ generation }`;
+		if ( declared.get( socket ) === key ) {
+			return null;
+		}
+		declared.set( socket, key );
+		return encodeClientRotationMessage( { kind: 'hello', capabilities, generation } );
+	}
+
+	function wrapWebSocketClass( Base: typeof WebSocket ): typeof WebSocket {
+		type Sendable = Parameters< WebSocket[ 'send' ] >[ 0 ];
+		const Wrapped = class extends ( Base as unknown as new (
+			...args: ConstructorParameters< typeof WebSocket >
+		) => WebSocket ) {
+			public override send( data: Sendable ): void {
+				// The generation can change between two messages, for example
+				// when the persisted document loads. The server must know it
+				// before it reads the message.
+				const hello = helloFor( this );
+				if ( hello ) {
+					super.send( hello as Sendable );
+				}
+				super.send( data );
+			}
+		};
+		return Wrapped as unknown as typeof WebSocket;
+	}
+
+	function send( message: ClientRotationMessage ): void {
+		try {
+			currentProvider?.ws?.send(
+				encodeClientRotationMessage( message ) as Parameters< WebSocket[ 'send' ] >[ 0 ]
+			);
+		} catch ( error: unknown ) {
+			logger.warn( 'Could not send a rotation message', { error } );
+		}
+	}
+
+	function stopHolding(): void {
+		if ( active ) {
+			clearTimeout( active.timer );
+			active = null;
+		}
+	}
+
+	function releaseLocally(): void {
+		if ( ! active ) {
+			return;
+		}
+		stopHolding();
+		try {
+			documentRotation?.release();
+		} catch ( error: unknown ) {
+			logger.error( 'Could not release held edits', { error } );
+		}
+	}
+
+	function handle( message: ServerRotationMessage ): void {
+		switch ( message.kind ) {
+			case 'hold': {
+				if ( ! documentRotation ) {
+					send( { kind: 'abort', rotationId: message.rotationId } );
+					return;
+				}
+				if ( ! active ) {
+					try {
+						documentRotation.hold( () => {
+							// An undo or redo applied the held edits.
+							if ( active ) {
+								const rotationId = active.id;
+								stopHolding();
+								send( { kind: 'abort', rotationId } );
+							}
+						} );
+					} catch ( error: unknown ) {
+						logger.warn( 'Could not hold for a rotation', { error } );
+						send( { kind: 'abort', rotationId: message.rotationId } );
+						return;
+					}
+				} else {
+					clearTimeout( active.timer );
+				}
+				active = {
+					id: message.rotationId,
+					timer: setTimeout( () => {
+						logger.warn( 'Rotation did not finish; releasing held edits' );
+						releaseLocally();
+					}, CLIENT_HOLD_TIMEOUT_MS ),
+				};
+				send( { kind: 'held', rotationId: message.rotationId } );
+				return;
+			}
+
+			case 'rebuild': {
+				if ( ! documentRotation || active?.id !== message.rotationId ) {
+					send( { kind: 'abort', rotationId: message.rotationId } );
+					return;
+				}
+				let update: Uint8Array;
+				try {
+					update = documentRotation.rebuild();
+				} catch ( error: unknown ) {
+					logger.warn( 'Could not rebuild the document', { error } );
+					send( { kind: 'abort', rotationId: message.rotationId } );
+					return;
+				}
+				if ( update.byteLength === 0 || update.byteLength > MAX_ROTATION_UPDATE_BYTES ) {
+					send( { kind: 'abort', rotationId: message.rotationId } );
+					return;
+				}
+				send( { kind: 'rebuilt', rotationId: message.rotationId, update } );
+				return;
+			}
+
+			case 'replace': {
+				if ( ! documentRotation ) {
+					return;
+				}
+				// A rotation ID of 0 replaces a stale document, without a hold.
+				if ( message.rotationId !== 0 && active?.id !== message.rotationId ) {
+					logger.warn( 'Replacing after the hold ended', { rotationId: message.rotationId } );
+				}
+				stopHolding();
+				logger.info( 'Replacing the document', { generation: message.generation } );
+				documentRotation.replace( message.update ).catch( ( error: unknown ) => {
+					// Gutenberg keeps the current document when it cannot load
+					// the new one, still holding. The server no longer reads
+					// this connection, so apply the held edits and connect
+					// again, as a client that cannot rotate.
+					logger.error( 'Could not replace the document; keeping it', { error } );
+					try {
+						documentRotation.release();
+					} catch ( releaseError: unknown ) {
+						logger.error( 'Could not release held edits', { error: releaseError } );
+					}
+					rotationFailed = true;
+					currentProvider?.disconnect();
+					currentProvider?.connect();
+				} );
+				return;
+			}
+
+			case 'release':
+				if ( active?.id === message.rotationId ) {
+					releaseLocally();
+				}
+		}
+	}
+
+	function attach( provider: WebsocketProvider ): () => void {
+		currentProvider = provider;
+		const handlers = provider.messageHandlers as unknown as MessageHandler[];
+		const syncHandler = handlers[ MESSAGE_SYNC ];
+
+		// eslint-disable-next-line security/detect-object-injection
+		handlers[ ROTATION_MESSAGE_TYPE ] = ( _encoder, decoder ) => {
+			let message: ServerRotationMessage;
+			try {
+				message = readServerRotationMessage( decoder );
+			} catch ( error: unknown ) {
+				logger.error( 'Malformed rotation message', { error } );
+				return;
+			}
+			handle( message );
+		};
+
+		// While holding, Gutenberg applies the held edits before a remote
+		// change, so that they apply to the content they came from.
+		handlers[ MESSAGE_SYNC ] = ( encoder, decoder, ...rest ) => {
+			if ( active && decoder.arr[ decoder.pos ] !== SYNC_STEP_1 ) {
+				flushLocalUpdates?.();
+			}
+			syncHandler?.( encoder, decoder, ...rest );
+		};
+
+		// A closed connection cannot finish the rotation. The client keeps its
+		// document and connects again.
+		const onConnectionClose = (): void => releaseLocally();
+		provider.on( 'connection-close', onConnectionClose );
+
+		return () => {
+			provider.off( 'connection-close', onConnectionClose );
+			stopHolding();
+			currentProvider = null;
+		};
+	}
+
+	return {
+		supported: Boolean( documentRotation ),
+		wrapWebSocketClass,
+		attach,
+	};
+}

@@ -1,3 +1,4 @@
+import type { DocumentRotation } from '@/document-rotation';
 import type {
 	ConnectionStatus as WordPressConnectionStatus,
 	ProviderCreatorOptions as WordPressProviderCreatorOptions,
@@ -44,6 +45,8 @@ export type ProviderOn = < K extends keyof ProviderEventMap >(
 export interface ProviderCreatorResult {
 	destroy: () => void;
 	on: ProviderOn;
+	/** Newer Gutenberg versions read this. See `document-rotation.ts`. */
+	supportsDocumentRotation?: boolean;
 }
 
 /**
@@ -55,6 +58,10 @@ export interface ProviderCreatorResult {
  */
 export type ProviderCreatorOptions = WordPressProviderCreatorOptions & {
 	Y?: typeof YjsModule;
+	/** Applies local edits that Gutenberg holds back. Older versions do not pass it. */
+	flushLocalUpdates?: () => void;
+	/** Gutenberg's document rotation hooks. Older versions do not pass them. */
+	documentRotation?: DocumentRotation;
 };
 
 export type ProviderCreator = (

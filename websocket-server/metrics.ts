@@ -16,6 +16,7 @@ import {
 import { monitorServerErrors } from './error-logging';
 import { getRawDataSizeBytes, getRequestPathname } from './utils';
 
+import type { RotationRecord } from './post-room';
 import type { ProtocolMessage } from './protocol';
 import type { RawData, WebSocketServer } from 'ws';
 
@@ -139,6 +140,34 @@ function reconcileConnectedClients( wss: WebSocketServer ): void {
 	activeConnectionsGauge.set( getActiveConnectionCount( wss ) );
 	activeClientsGauge.set( getActiveClientCount( wss ) );
 	activeCollaboratorsGauge.set( getActiveCollaboratorCount( wss ) );
+}
+
+const docRotationsCounter = new Counter( {
+	name: 'wpvip_rtc_doc_rotations_total',
+	help: 'Post room document rotations, by outcome (rotated, aborted, skipped)',
+	labelNames: [ 'outcome' ],
+} );
+
+const docRotationDurationHistogram = new Histogram( {
+	name: 'wpvip_rtc_doc_rotation_duration_seconds',
+	help: 'Time from the start of a document rotation to its end',
+	labelNames: [ 'outcome' ],
+	buckets: [ 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 ],
+} );
+
+const docRotationBytesRemovedCounter = new Counter( {
+	name: 'wpvip_rtc_doc_rotation_bytes_removed_total',
+	help: 'Encoded document bytes removed by document rotations',
+} );
+
+export function recordDocRotation( record: RotationRecord ): void {
+	docRotationsCounter.inc( { outcome: record.outcome } );
+	if ( record.outcome !== 'skipped' ) {
+		docRotationDurationHistogram.observe( { outcome: record.outcome }, record.durationSeconds );
+	}
+	if ( record.outcome === 'rotated' ) {
+		docRotationBytesRemovedCounter.inc( Math.max( 0, record.bytesBefore - record.bytesAfter ) );
+	}
 }
 
 export function recordMessage( data: RawData, isBinary: boolean ): void {

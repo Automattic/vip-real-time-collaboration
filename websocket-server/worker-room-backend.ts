@@ -28,6 +28,7 @@ import {
 	ROOM_WORKER_STALL_TIMEOUT,
 } from './config';
 import { logServerError } from './error-logging';
+import { recordDocRotation } from './metrics';
 
 import type {
 	RoomBackend,
@@ -362,6 +363,9 @@ class RoomWorker {
 		}
 		for ( const [ id, frame ] of reply.sends ) {
 			this.connections.get( id )?.handlers.send( frame );
+		}
+		for ( const rotation of reply.rotations ?? [] ) {
+			recordDocRotation( rotation );
 		}
 		for ( const id of reply.closed ) {
 			this.remove( id )?.finish();

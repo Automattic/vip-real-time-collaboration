@@ -7,7 +7,8 @@ import {
 	SHUTDOWN_TIMEOUT,
 } from './config';
 import { logServerError } from './error-logging';
-import { createMetricsServer, startMetricsMaintenanceLoop } from './metrics';
+import { createMetricsServer, recordDocRotation, startMetricsMaintenanceLoop } from './metrics';
+import { setRotationReporter } from './post-room';
 import { closeRtcServer, createRtcServer } from './server';
 import { createWorkerRoomBackend } from './worker-room-backend';
 
@@ -27,6 +28,8 @@ const host = process.env.HOST || DEFAULT_HOST;
 const port = parseInt( process.env.PORT || '', 10 ) || DEFAULT_PORT;
 const connectionTimeout =
 	parseInt( process.env.CONNECTION_TIMEOUT || '', 10 ) || DEFAULT_CONNECTION_TIMEOUT;
+// Without workers, rooms run in this thread and report rotations directly.
+setRotationReporter( recordDocRotation );
 const roomBackend = ROOM_WORKERS > 0 ? createWorkerRoomBackend( ROOM_WORKERS ) : undefined;
 const { server, wss } = createRtcServer( { connectionTimeout, roomBackend } );
 

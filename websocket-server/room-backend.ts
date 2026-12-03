@@ -1,7 +1,8 @@
 import { docs, setupWSConnection } from '@y/websocket-server/utils';
 
 import { isCollectionRoom, setupCollectionConnection } from './collection-room';
-import { encodeMessage } from './protocol';
+import { createPostRoomConnection } from './post-room';
+import { encodeFrame } from './room-frame';
 import { RoomWebSocket } from './room-websocket';
 
 import type { IncomingMessage } from 'node:http';
@@ -63,29 +64,18 @@ function roomConnectionCount( room: string ): number {
 	return docs.get( room )?.conns.size ?? 0;
 }
 
-// y-websocket-server broadcasts by passing the same payload object to each
-// connection of a room. Keeping the frame of each payload object encodes one
-// broadcast one time. The entry goes away with the payload.
-const frames = new WeakMap< Uint8Array, { room: string; frame: RoomFrame } >();
-
-function encodeFrame( room: string, payload: Uint8Array ): RoomFrame {
-	const cached = frames.get( payload );
-	if ( cached?.room === room ) {
-		return cached.frame;
-	}
-	const frame: RoomFrame = { data: encodeMessage( { type: 'data', room, payload } ) };
-	// A y-websocket sync message starts with byte 0, and sync step 2 has type 1.
-	// The server sends sync step 2 only in reply to a client's sync step 1.
-	if ( payload[ 0 ] === 0 && payload[ 1 ] === 1 ) {
-		frame.syncReplyBytes = payload.byteLength;
-	}
-	frames.set( payload, { room, frame } );
-	return frame;
+/** Post rooms can rotate their document. See `post-room.ts`. Collection rooms cannot. */
+function isPostRoom( room: string ): boolean {
+	return /^site-\d+\/postType\/[^/]+-\d+$/.test( room );
 }
 
 /** Holds each room in the calling thread. */
 export const localRoomBackend: RoomBackend = {
-	createConnection( room, { send, onClose } ) {
+	createConnection( room, handlers ) {
+		if ( isPostRoom( room ) ) {
+			return createPostRoomConnection( room, handlers );
+		}
+		const { send, onClose } = handlers;
 		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
 			send( encodeFrame( room, payload ), callback );
 		} );
