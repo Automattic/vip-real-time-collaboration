@@ -19,11 +19,11 @@
  *   (an older plugin) has no known generation and cannot rotate.
  * - A room that has no generation yet (a new room, or one that lost its
  *   state) takes it from the first client with content, as y-websocket takes
- *   the content itself from the first client. Until the room rotates, a
- *   client with a newer generation takes the room in the same way, so that a
- *   tab that slept through a rotation cannot replace the saved document. The
- *   tabs it displaces are stale, and one that edited the older document is
- *   asked to reload.
+ *   the content itself from the first client. Until the room rotates or a
+ *   client edits its document, one client with a newer generation takes the
+ *   room in the same way, so that a tab that slept through a rotation cannot
+ *   replace the saved document. The tabs it displaces are stale, and one that
+ *   edited the older document is asked to reload.
  * - A client with another document (an older, newer or different generation)
  *   is stale. The server sends it the current document to replace its own,
  *   and ignores its sync messages. A stale client that may have edits the
@@ -230,10 +230,11 @@ interface PostRoom {
 	/** The ID of the room's generation, or 0 for a document never rotated. */
 	generationId: number;
 	/**
-	 * The room rotated, and gave its document's identity. Until then the
-	 * identity came from a client, and a newer document can take the room.
+	 * A newer document can no longer take the room: the room rotated and gave
+	 * its document's identity, a newer document already took the room, or a
+	 * client edited the room's document. See `moveToNewerGeneration`.
 	 */
-	identityIssued: boolean;
+	identityFixed: boolean;
 	/** Random for each room object, so a client can tell that the room lost its state. */
 	readonly instance: number;
 	readonly connections: Set< PostConnection >;
@@ -298,7 +299,7 @@ function getRoom( name: string ): PostRoom {
 			epoch: 0,
 			generation: undefined,
 			generationId: 0,
-			identityIssued: false,
+			identityFixed: false,
 			instance: randomId(),
 			connections: new Set(),
 			rotation: null,
@@ -572,7 +573,7 @@ function admit( room: PostRoom, connection: PostConnection ): void {
 		attach( room, connection );
 		return;
 	}
-	if ( generation > roomGeneration && ! room.identityIssued ) {
+	if ( generation > roomGeneration && ! room.identityFixed ) {
 		// The room lost its state and took an older document from its first
 		// client, such as a tab that slept through a rotation.
 		moveToNewerGeneration( room, connection );
@@ -585,7 +586,8 @@ function admit( room: PostRoom, connection: PostConnection ): void {
 /**
  * Move the room to the newer document of a connection. A tab that edited the
  * older document keeps its edits until the user reloads. The others get the
- * newer document.
+ * newer document. This happens at most once for each room, and only before
+ * anyone edited the room's document: a client could claim any generation.
  */
 function moveToNewerGeneration( room: PostRoom, connection: PostConnection ): void {
 	log( 'warn', 'post_room_newer_generation', {
@@ -597,6 +599,7 @@ function moveToNewerGeneration( room: PostRoom, connection: PostConnection ): vo
 		abortRotation( room, 'newer_generation' );
 	}
 	const displaced = attachedConnections( room );
+	room.identityFixed = true;
 	room.epoch += 1;
 	room.generation = connection.generation as number;
 	room.generationId = connection.generationId;
@@ -1053,7 +1056,7 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	room.epoch += 1;
 	room.generation = generation;
 	room.generationId = generationId;
-	room.identityIssued = true;
+	room.identityFixed = true;
 	const doc = currentDoc( room );
 	Y.applyUpdateV2( doc, replacement );
 	startBridge( room, previousDoc, doc, previousGeneration, previousGenerationId );
@@ -1457,8 +1460,10 @@ function receive( room: PostRoom, connection: PostConnection, payload: Uint8Arra
 		return;
 	}
 	if ( payload[ 0 ] === 0 && payload[ 1 ] === 2 ) {
-		// A sync update carries the client's own edits.
+		// A sync update carries the client's own edits. A sync step 2, such as
+		// a tab's document that fills the room after a restart, does not.
 		connection.edited = true;
+		room.identityFixed = true;
 	}
 	connection.socket.emit( 'message', payload, true );
 	if ( isSyncContent( payload ) ) {

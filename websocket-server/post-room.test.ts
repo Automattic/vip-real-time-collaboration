@@ -1135,14 +1135,18 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( other.text(), first.text() );
 	} );
 
-	it( 'moves a room that lost its state to a newer document that a tab loaded, and asks the tabs that edited the older one to reload', async () => {
-		const room = uniqueRoom();
+	/**
+	 * A user's tab sleeps through a rotation. The other user works on, saves
+	 * and leaves, and the empty room expires. Returns the sleeping tab and
+	 * the saved document.
+	 */
+	async function sleepThroughRotation(
+		room: string
+	): Promise< { sleeper: Client; saved: Y.Doc } > {
 		const sleeper = client( room );
 		const worker = client( room );
 		sleeper.type( 'Hello' );
 		settle();
-		// The sleeper's laptop sleeps. The room rotates without it, and the
-		// other user works on, saves and leaves.
 		sleeper.disconnect();
 		worker.churn( 200 );
 		await run( 100 );
@@ -1151,39 +1155,73 @@ describe( 'post room document rotation', () => {
 		settle();
 		worker.disconnect();
 		clients.delete( worker );
-
-		// The empty room expires. The sleeper's tab wakes first, without new
-		// edits, and another tab opens the post meanwhile and types.
 		deleteAllPostRoomsForTests();
-		sleeper.edited = false;
-		sleeper.connect();
-		settle();
-		const typist = client( room );
-		settle();
-		typist.type( ' typed in the old document' );
-		settle();
-		// Then the other user opens the post, which has the saved document.
 		const saved = new Y.Doc();
 		Y.applyUpdate( saved, Y.encodeStateAsUpdate( worker.doc ) );
+		return { sleeper, saved };
+	}
+
+	it( 'moves a room that lost its state to a newer document that a tab loaded, once', async () => {
+		const room = uniqueRoom();
+		const { sleeper, saved } = await sleepThroughRotation( room );
+		// The sleeping tab wakes first, and another tab opens the post.
+		sleeper.connect();
+		settle();
+		const reader = client( room );
+		settle();
+		assert.strictEqual( reader.text(), 'Hello' );
+		// Then the other user opens the post, which has the saved document.
 		const reopened = client( room, {}, saved );
 		settle();
 
 		assert.strictEqual( reopened.closedByServer, false );
 		assert.ok( reopened.text().endsWith( ' and an hour of work' ), reopened.text() );
 		assert.strictEqual( generationOf( getPostRoomDoc( room ) as Y.Doc ), 1 );
-		// The sleeper's tab gets the newer document, and edits it with the others.
-		assert.strictEqual( sleeper.closedByServer, false );
+		// The sleeping tab edited the older document, and keeps that until
+		// the user reloads.
+		assert.strictEqual( sleeper.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+		assert.strictEqual( sleeper.text(), 'Hello' );
+		// The reader gets the newer document.
+		assert.strictEqual( reader.closedByServer, false );
 		assert.deepStrictEqual(
-			sleeper.received.slice( -2 ).map( message => message.kind ),
+			reader.received.slice( -2 ).map( message => message.kind ),
 			[ 'hold', 'replace' ]
 		);
-		sleeper.type( ' and more' );
+		// Another client with a higher generation cannot move the room again.
+		const newer = new Y.Doc();
+		newer.getMap( 'document' ).set( 'content', new Y.Text( 'Other' ) );
+		newer.getMap( 'state' ).set( 'generation', 5 );
+		const claimant = client( room, {}, newer );
+		settle();
+		assert.strictEqual( generationOf( getPostRoomDoc( room ) as Y.Doc ), 1 );
+		assert.strictEqual( reopened.closedByServer, false );
+		assert.strictEqual( reader.closedByServer, false );
+		assert.strictEqual( claimant.text(), reopened.text() );
+
+		// The reader edits it with the others.
+		reader.type( ' and more' );
 		settle();
 		assert.ok( reopened.text().endsWith( ' and an hour of work and more' ), reopened.text() );
-		assert.strictEqual( sleeper.text(), reopened.text() );
-		// The typist keeps its edits until the user reloads.
-		assert.strictEqual( typist.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
-		assert.ok( typist.text().endsWith( ' typed in the old document' ), typist.text() );
+		assert.strictEqual( reader.text(), reopened.text() );
+	} );
+
+	it( 'does not move a room that a client edited to a newer document', async () => {
+		const room = uniqueRoom();
+		const { sleeper, saved } = await sleepThroughRotation( room );
+		sleeper.connect();
+		settle();
+		const typist = client( room );
+		settle();
+		typist.type( ' typed' );
+		settle();
+		const reopened = client( room, {}, saved );
+		settle();
+
+		// The newer tab gets the room's document, as it did not edit.
+		assert.strictEqual( generationOf( getPostRoomDoc( room ) as Y.Doc ), 0 );
+		assert.strictEqual( typist.closedByServer, false );
+		assert.strictEqual( sleeper.closedByServer, false );
+		assert.strictEqual( reopened.text(), 'Hello typed' );
 	} );
 
 	it( 'does not let a tab with a higher generation move a room after the room rotated', async () => {
@@ -1261,12 +1299,11 @@ describe( 'post room document rotation', () => {
 		replaced.connect();
 		settle();
 
-		// The room moves to the newer document. The tab that edited the older
-		// one keeps its edit until the user reloads.
-		assert.strictEqual( replaced.closedByServer, false );
+		// The room keeps its document and the edit made on it. The other tab
+		// keeps its edit until the user reloads.
+		assert.strictEqual( replaced.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
 		assert.strictEqual( replaced.text(), 'Hello after' );
-		assert.strictEqual( generationOf( getPostRoomDoc( room ) as Y.Doc ), 1 );
-		assert.strictEqual( returning.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+		assert.strictEqual( returning.closedByServer, false );
 		assert.strictEqual( returning.text(), 'Hello before' );
 	} );
 
