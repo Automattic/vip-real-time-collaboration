@@ -942,6 +942,62 @@ test.describe( 'Document rotation', () => {
 		await expectNoDisconnectNotice( c );
 	} );
 
+	test( 'keeps the undo history of a tab that comes back after a rotation it missed', async ( {
+		browser,
+		page,
+	} ) => {
+		const [ a, b, c ] = await openThree( browser, page );
+		await typeTokens( b, 'Beta paragraph.', 'bw', 30 );
+		await expectSameContent( [ a, b, c ] );
+		// The editor shows a connection notice that covers the canvas while
+		// B is offline, so its history moves through the editor store.
+		const moveHistory = ( step: 'undo' | 'redo', times: number ) =>
+			b.page.evaluate(
+				( { step: direction, times: count } ) => {
+					const { dispatch } = ( window as any ).wp.data;
+					for ( let index = 0; index < count; index++ ) {
+						dispatch( 'core/editor' )[ direction ]();
+					}
+				},
+				{ step, times }
+			);
+
+		// B loses its connection, and the others rotate and edit without it.
+		b.tap.blocked = true;
+		await cutConnection( b );
+		await expectPresence( a, 2 );
+		await churn( a, 0, 400 );
+		await Promise.all( [ a, c ].map( tab => waitForEvent( tab, 'in', 'replace' ) ) );
+		await clickParagraph( c, 'Gamma paragraph.' );
+		await c.page.keyboard.type( ' C after rotation', { delay: 20 } );
+
+		// B undoes offline, and comes back as a stale client. It redoes while
+		// the server holds it, and again after its new document arrives.
+		await moveHistory( 'undo', 10 );
+		b.tap.latency = ( direction, kind ) => ( direction === 'in' && kind === 'replace' ? 1500 : 0 );
+		let redoneWhileHeld: Promise< void > | null = null;
+		b.tap.onEvent = ( direction, kind ) => {
+			if ( direction === 'in' && kind === 'hold' && ! redoneWhileHeld ) {
+				redoneWhileHeld = moveHistory( 'redo', 5 );
+			}
+		};
+		b.tap.blocked = false;
+		await waitForEvent( b, 'in', 'replace', 60_000 );
+		await expect.poll( () => redoneWhileHeld !== null ).toBe( true );
+		await redoneWhileHeld;
+		b.tap.onEvent = undefined;
+		b.tap.latency = undefined;
+		await b.page.waitForTimeout( 500 );
+		await moveHistory( 'redo', 5 );
+
+		const content = await expectSameContent( [ a, b, c ] );
+		expectEachTokenOnce( content, 'bw', 30 );
+		expect( occurrences( content, 'C after rotation' ) ).toBe( 1 );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		expect( count( b.tap, 'in', 'replace' ) ).toBe( 1 );
+		await expectNoDisconnectNotice( b );
+	} );
+
 	test( 'keeps an undo pressed while the new document is on its way', async ( {
 		browser,
 		page,
