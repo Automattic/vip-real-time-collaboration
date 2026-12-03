@@ -269,9 +269,12 @@ class Client {
 		switch ( message.kind ) {
 			case 'hold':
 				this.holding = true;
-				this.send(
-					encodeClientRotationMessage( { kind: 'held', rotationId: message.rotationId } )
-				);
+				// As the plugin's client, a stale client does not answer.
+				if ( message.rotationId !== 0 ) {
+					this.send(
+						encodeClientRotationMessage( { kind: 'held', rotationId: message.rotationId } )
+					);
+				}
 				return;
 			case 'rebuild':
 				if ( this.options.ignoreRebuild ) {
@@ -571,8 +574,9 @@ describe( 'post room document rotation', () => {
 			Uint8Array.of( 20, 0, 2, 1 ),
 			// Trailing bytes.
 			Uint8Array.of( 20, 1, 5, 0 ),
-			// Rotation ID 0 for a rebuilt document.
+			// Rotation ID 0 for a rebuilt document, and for held.
 			Uint8Array.of( 20, 2, 0, 1, 1 ),
+			Uint8Array.of( 20, 1, 0 ),
 			// Truncated update.
 			Uint8Array.of( 20, 2, 1, 10, 1, 2 ),
 		] ) {

@@ -17,8 +17,8 @@
  *            the one that the client last got in `welcome` for this room.
  *            Flags: `CAPABILITY_ROTATION`, and, only with it,
  *            `HELLO_UNSYNCED_EDITS` and `HELLO_EDITED`.
- * - held:    [varuint rotationId] The client holds its local edits. 0 answers the
- *            hold of a stale client, and the server ignores it.
+ * - held:    [varuint rotationId] The client holds its local edits. Never 0: a
+ *            stale client does not answer its hold.
  * - rebuilt: [varuint rotationId][varUint8Array update] The leader's rebuilt document (Yjs V2 update).
  * - abort:   [varuint rotationId] The client cannot take part. The server ignores 0.
  *
@@ -208,7 +208,7 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 			break;
 		}
 		case CLIENT_KINDS.held:
-			message = { kind: 'held', rotationId: readCheckedVarUint( decoder ) };
+			message = { kind: 'held', rotationId: readRotationId( decoder ) };
 			break;
 		case CLIENT_KINDS.rebuilt:
 			message = {
