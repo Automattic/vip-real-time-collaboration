@@ -53,13 +53,13 @@ export const CAPABILITY_ROTATION = 1;
  * server may not have. A server that cannot merge them into its current
  * document must not replace the client's document.
  */
-export const HELLO_UNSYNCED_EDITS = 2;
+const HELLO_UNSYNCED_EDITS = 2;
 
 /**
  * The client changed its current document, so a server that did not have
  * that document since then may not have those edits.
  */
-export const HELLO_EDITED = 4;
+const HELLO_EDITED = 4;
 
 /**
  * Room close code for a client that cannot follow the room to its current

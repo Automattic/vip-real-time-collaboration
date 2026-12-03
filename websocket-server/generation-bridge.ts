@@ -41,7 +41,7 @@ export class BridgeError extends Error {
 }
 
 /** Origin of the bridge's transactions on the new document. */
-export const BRIDGE_ORIGIN = 'vip-rtc-generation-bridge';
+const BRIDGE_ORIGIN = 'vip-rtc-generation-bridge';
 
 /** A range of old item IDs, and where the same content starts in the new document. */
 interface Segment {

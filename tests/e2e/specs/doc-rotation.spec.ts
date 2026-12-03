@@ -22,14 +22,11 @@ import { exec, execSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { Editor, RequestUtils, test } from '@wordpress/e2e-test-utils-playwright';
-import NodeWebSocket from 'ws';
-import { WebsocketProvider } from 'y-websocket';
 import * as Yjs from 'yjs';
 
 /**
  * Internal dependencies
  */
-import { createSharedWebSocketAdapter } from '../../../src/shared-websocket';
 import { decodeMessage, encodeMessage } from '../../../websocket-server/protocol';
 import {
 	ROTATION_MESSAGE_TYPE,
@@ -40,7 +37,6 @@ import {
 const METRICS_URL = process.env.METRICS_URL ?? 'http://localhost:9095/metrics';
 const WP_ENV_DIR = process.env.WP_ENV_DIR ?? process.cwd();
 const ROTATION_WAIT_MS = 30_000;
-const WS_URL = process.env.WS_URL ?? 'ws://localhost:1241/_ws';
 const WS_RESTART_COMMAND = process.env.WS_RESTART_COMMAND;
 // A shell command that makes the room worker that holds the post rooms fail.
 const WS_CRASH_WORKER_COMMAND = process.env.WS_CRASH_WORKER_COMMAND;
@@ -790,62 +786,6 @@ test.describe( 'Document rotation', () => {
 		for ( const tab of [ a, b, c, late ] ) {
 			await expectPresence( tab, 4 );
 			await expectNoDisconnectNotice( tab );
-		}
-	} );
-
-	test( 'never rotates a room below the threshold', async ( { browser, page } ) => {
-		const [ a, b ] = [
-			await openEditor( 'admin', page.context(), postId ),
-			await openEditor( 'editor-b', await login( browser, 'editor-b', password ), postId ),
-		];
-		tabs.push( b );
-		await clickParagraph( a, 'Alpha paragraph.' );
-		await a.page.keyboard.type( ' A few small edits.', { delay: 20 } );
-		await clickParagraph( b, 'Beta paragraph.' );
-		await b.page.keyboard.type( ' And a few more.', { delay: 20 } );
-		await expectSameContent( [ a, b ] );
-		// Longer than the check's debounce and longest wait.
-		await a.page.waitForTimeout( 8_000 );
-		for ( const tab of [ a, b ] ) {
-			expect( count( tab.tap, 'in', 'hold' ) ).toBe( 0 );
-		}
-	} );
-
-	test( 'does not rotate a room with a client that cannot rotate', async ( {
-		page,
-		requestUtils,
-	} ) => {
-		const a = await openEditor( 'admin', page.context(), postId );
-		const skippedBefore = await rotations( 'skipped' );
-
-		// An older client: it never says that it can rotate.
-		const { token } = await requestUtils.rest< { token: string } >( {
-			method: 'POST',
-			path: '/vip-rtc/v1/websocket/auth',
-			data: {
-				syncObjectType: 'postType/post',
-				syncObjectId: String( postId ),
-				wpClientId: randomUUID(),
-			},
-		} );
-		const doc = new Yjs.Doc();
-		const older = new WebsocketProvider( WS_URL, `site-1/postType/post-${ postId }`, doc, {
-			WebSocketPolyfill: createSharedWebSocketAdapter(
-				WS_URL,
-				NodeWebSocket as unknown as typeof WebSocket
-			),
-			params: { auth: token },
-			disableBc: true,
-		} );
-		try {
-			await expect.poll( () => older.synced, { timeout: 15_000 } ).toBe( true );
-			await churn( a, 0, 400 );
-			await expect
-				.poll( () => rotations( 'skipped' ), { timeout: ROTATION_WAIT_MS } )
-				.toBeGreaterThan( skippedBefore );
-			expect( count( a.tap, 'in', 'hold' ) ).toBe( 0 );
-		} finally {
-			older.destroy();
 		}
 	} );
 

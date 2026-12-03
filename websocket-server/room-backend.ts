@@ -1,7 +1,7 @@
 import { docs, setupWSConnection } from '@y/websocket-server/utils';
 
 import { isCollectionRoom, setupCollectionConnection } from './collection-room';
-import { createPostRoomConnection } from './post-room';
+import { createPostRoomConnection, isPostRoom } from './post-room';
 import { encodeFrame } from './room-frame';
 import { RoomWebSocket } from './room-websocket';
 
@@ -69,10 +69,6 @@ function roomConnectionCount( room: string ): number {
 }
 
 /** Post rooms can rotate their document. See `post-room.ts`. Collection rooms cannot. */
-function isPostRoom( room: string ): boolean {
-	return /^site-\d+\/postType\/[^/]+-\d+$/.test( room );
-}
-
 /** Holds each room in the calling thread. */
 export const localRoomBackend: RoomBackend = {
 	createConnection( room, handlers ) {
