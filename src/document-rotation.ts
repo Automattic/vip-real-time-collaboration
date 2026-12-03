@@ -44,6 +44,7 @@ export interface DocumentRotation {
 
 const STATE_MAP_KEY = 'state';
 const GENERATION_KEY = 'generation';
+const GENERATION_ID_KEY = 'generationId';
 const MESSAGE_SYNC = 0;
 const SYNC_STEP_1 = 0;
 
@@ -70,7 +71,7 @@ type MessageHandler = (
 ) => void;
 
 /** The generation of a document, or null when it is still empty. */
-export function readGeneration( ydoc: Y.Doc ): number | null {
+function readGeneration( ydoc: Y.Doc ): number | null {
 	if ( ydoc.store.clients.size === 0 ) {
 		return null;
 	}
@@ -78,6 +79,12 @@ export function readGeneration( ydoc: Y.Doc ): number | null {
 	return 'number' === typeof generation && Number.isInteger( generation ) && generation >= 0
 		? generation
 		: 0;
+}
+
+/** The ID that the rebuild gave a document, or 0 for a document never rebuilt. */
+function readGenerationId( ydoc: Y.Doc ): number {
+	const id = ydoc.getMap( STATE_MAP_KEY ).get( GENERATION_ID_KEY );
+	return 'number' === typeof id && Number.isInteger( id ) && id > 0 && id <= 0xffffffff ? id : 0;
 }
 
 /** What the provider does for rotation. */
@@ -117,8 +124,9 @@ export function createRoomRotation(
 	function helloFor( socket: object ): Uint8Array | null {
 		const capabilities = documentRotation ? CAPABILITY_ROTATION : 0;
 		const generation = readGeneration( ydoc );
+		const generationId = generation === null ? 0 : readGenerationId( ydoc );
 		const unsynced = Boolean( documentRotation ) && unsyncedEdits;
-		const key = `${ capabilities }:${ generation }:${ unsynced }`;
+		const key = `${ capabilities }:${ generation }:${ generationId }:${ unsynced }`;
 		if ( declared.get( socket ) === key ) {
 			return null;
 		}
@@ -128,6 +136,7 @@ export function createRoomRotation(
 			capabilities,
 			unsyncedEdits: unsynced,
 			generation,
+			generationId,
 		} );
 	}
 

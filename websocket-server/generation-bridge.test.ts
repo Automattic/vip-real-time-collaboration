@@ -85,7 +85,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'Hello world' ] );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 		textOf( newDoc, 0 ).insert( 0, 'Big ' );
 		textOf( offline, 0 ).insert( 5, ' there' );
@@ -99,7 +99,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'Hello world' ] );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 		textOf( newDoc, 0 ).insert( 11, '!' );
 		textOf( newDoc, 0 ).delete( 0, 1 );
@@ -113,7 +113,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'First', 'Second' ] );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 		blocksOf( offline ).insert( 1, [ block( 'Middle', { align: 'left' } ) ] );
 		bridge.apply( offlineUpdate( offline, bridge ) );
@@ -134,7 +134,7 @@ describe( 'generation bridge', () => {
 		blocksOf( server ).get( 2 ).set( 'align', 'left' );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 		blocksOf( newDoc ).get( 2 ).set( 'align', 'center' );
 		blocksOf( offline ).delete( 1, 1 );
@@ -156,7 +156,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'First', 'Second' ] );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 		blocksOf( newDoc ).delete( 1, 1 );
 		textOf( offline, 1 ).insert( 0, 'Edited ' );
@@ -174,7 +174,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'Hello' ] );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 		const before = Y.encodeStateVector( newDoc );
 
 		textOf( offline, 0 ).insert( 5, ' bold', { bold: true } );
@@ -186,7 +186,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'Hello' ] );
 		const offline = copyOf( server );
 		const newDoc = rebuild( server );
-		const bridge = new GenerationBridge( server, newDoc, 0 );
+		const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 		textOf( offline, 0 ).insert( 5, ' one' );
 		const vector = Y.encodeStateVector( offline );
@@ -201,7 +201,7 @@ describe( 'generation bridge', () => {
 		const server = createDoc( [ 'Hello' ] );
 		const newDoc = rebuild( server );
 		textOf( newDoc, 0 ).insert( 0, 'x' );
-		assert.throws( () => new GenerationBridge( server, newDoc, 0 ), BridgeError );
+		assert.throws( () => new GenerationBridge( server, newDoc, 0, 0 ), BridgeError );
 	} );
 
 	it( 'keeps the content of both sides like Yjs, for random edits', () => {
@@ -246,7 +246,7 @@ describe( 'generation bridge', () => {
 			const offline = copyOf( server );
 			const plain = copyOf( server );
 			const newDoc = rebuild( server );
-			const bridge = new GenerationBridge( server, newDoc, 0 );
+			const bridge = new GenerationBridge( server, newDoc, 0, 0 );
 
 			for ( let step = 0; step < 8; step++ ) {
 				// The same edit, by index, on both documents of the server.

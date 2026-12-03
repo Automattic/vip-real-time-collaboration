@@ -99,6 +99,8 @@ function createEmptyLike( type: Type ): Type {
 export class GenerationBridge {
 	/** The generation of the old document. */
 	public readonly generation: number;
+	/** The generation ID of the old document. */
+	public readonly generationId: number;
 	private readonly oldDoc: Y.Doc;
 	private readonly newDoc: Y.Doc;
 	private readonly segments = new Map< number, Segment[] >();
@@ -106,10 +108,12 @@ export class GenerationBridge {
 	/**
 	 * @param source     The old document, at the rotation.
 	 * @param newDoc     The new document, right after it was filled with the rebuilt update.
-	 * @param generation The generation of the old document.
+	 * @param generation   The generation of the old document.
+	 * @param generationId The generation ID of the old document.
 	 */
-	public constructor( source: Y.Doc, newDoc: Y.Doc, generation: number ) {
+	public constructor( source: Y.Doc, newDoc: Y.Doc, generation: number, generationId: number ) {
 		this.generation = generation;
+		this.generationId = generationId;
 		this.newDoc = newDoc;
 		// Without garbage collection, deleted content keeps its place, so later
 		// inserts next to it land where they belong.

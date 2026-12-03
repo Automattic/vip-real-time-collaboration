@@ -7,8 +7,13 @@
  *
  * Client to server:
  * - hello:   [varuint flags][varuint generation + 1, or 0 for an empty document]
+ *            [varuint generationId, or 0 for a document never rebuilt]
  *            Sent before the first other message of a connection, and again
- *            whenever the client's document generation or flags change.
+ *            whenever the client's document generation or flags change. Two
+ *            documents of the same generation are the same document only
+ *            when their generation IDs match too: a room that lost its state
+ *            can rotate the same document again, to a different document
+ *            with the same generation number.
  *            Flags: `CAPABILITY_ROTATION`, and `HELLO_UNSYNCED_EDITS` (only
  *            with `CAPABILITY_ROTATION`).
  * - held:    [varuint rotationId] The client holds its local edits. 0 answers the
@@ -65,6 +70,8 @@ export type ClientRotationMessage =
 			capabilities: number;
 			unsyncedEdits: boolean;
 			generation: number | null;
+			/** The ID that the rebuild gave the document, or 0. */
+			generationId: number;
 	  }
 	| { kind: 'held'; rotationId: number }
 	| { kind: 'rebuilt'; rotationId: number; update: Uint8Array }
@@ -177,6 +184,7 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 				capabilities: flags === 0 ? 0 : CAPABILITY_ROTATION,
 				unsyncedEdits: flags === CAPABILITY_ROTATION + HELLO_UNSYNCED_EDITS,
 				generation: generationPlusOne === 0 ? null : generationPlusOne - 1,
+				generationId: readCheckedVarUint( decoder ),
 			};
 			break;
 		}
@@ -255,6 +263,7 @@ export function encodeClientRotationMessage( message: ClientRotationMessage ): U
 				message.capabilities + ( message.unsyncedEdits ? HELLO_UNSYNCED_EDITS : 0 )
 			);
 			encoding.writeVarUint( encoder, message.generation === null ? 0 : message.generation + 1 );
+			encoding.writeVarUint( encoder, message.generationId );
 			break;
 		case 'rebuilt':
 			encoding.writeVarUint( encoder, message.rotationId );

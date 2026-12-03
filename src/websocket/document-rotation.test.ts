@@ -102,6 +102,7 @@ describe( 'document rotation client', () => {
 			capabilities: CAPABILITY_ROTATION,
 			unsyncedEdits: false,
 			generation: 0,
+			generationId: 0,
 		} );
 
 		deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId: 7 } ) );
@@ -117,6 +118,7 @@ describe( 'document rotation client', () => {
 			capabilities: CAPABILITY_ROTATION,
 			unsyncedEdits: true,
 			generation: 0,
+			generationId: 0,
 		} );
 
 		// The server sends the document again, to the stale client.
@@ -182,6 +184,26 @@ describe( 'document rotation client', () => {
 		} finally {
 			mock.timers.reset();
 		}
+	} );
+
+	it( 'tells the server the generation ID of its document, and when it changes', () => {
+		const { doc, nextHello } = setup( () => Promise.resolve() );
+		doc.transact( () => {
+			doc.getMap( 'state' ).set( 'generation', 3 );
+			doc.getMap( 'state' ).set( 'generationId', 42 );
+		} );
+		assert.deepStrictEqual( nextHello(), {
+			kind: 'hello',
+			capabilities: CAPABILITY_ROTATION,
+			unsyncedEdits: false,
+			generation: 3,
+			generationId: 42,
+		} );
+		assert.strictEqual( nextHello(), null );
+
+		// Another document with the same generation number.
+		doc.getMap( 'state' ).set( 'generationId', 43 );
+		assert.strictEqual( ( nextHello() as { generationId: number } ).generationId, 43 );
 	} );
 
 	it( 'tells the server about edits made while not synced', () => {
