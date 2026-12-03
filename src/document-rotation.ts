@@ -5,9 +5,12 @@
  * Gutenberg offers `documentRotation` hooks to a provider when it can hold,
  * rebuild and replace an entity's document. This module answers the server's
  * rotation messages with those hooks, and tells the server, before any other
- * message of a connection, whether this client can rotate and which
- * generation its document has, and whether it made edits that the server
- * may not have.
+ * message of a connection, whether this client can rotate, which document
+ * it has (its generation and generation ID), whether it edited that
+ * document, and whether it made edits that the server may not have. The
+ * server says which room instance the connection reached (`welcome`); the
+ * next hello repeats it, so that the server can tell whether this tab synced
+ * its edits with a room that has since restarted.
  *
  * When Gutenberg cannot load a replacement, the tab keeps its document and
  * edits, and connects again as a stale client: the server takes its edits and
@@ -116,6 +119,10 @@ export function createRoomRotation(
 	// connection with `replace`.
 	let unsyncedEdits = false;
 	let replaced = false;
+	// Whether this tab edited its document, and the room instance that it
+	// last reached. See `replaceStaleClient` in `websocket-server/post-room.ts`.
+	let edited = false;
+	let roomInstance = 0;
 	// What each connection last told the server.
 	const declared = new WeakMap< object, string >();
 	let active: { id: number; timer: ReturnType< typeof setTimeout > } | null = null;
@@ -137,6 +144,8 @@ export function createRoomRotation(
 			unsyncedEdits: unsynced,
 			generation,
 			generationId,
+			edited,
+			roomInstance,
 		} );
 	}
 
@@ -240,6 +249,10 @@ export function createRoomRotation(
 
 	function handle( message: ServerRotationMessage ): void {
 		switch ( message.kind ) {
+			case 'welcome':
+				roomInstance = message.roomInstance;
+				return;
+
 			case 'hold': {
 				if ( ! documentRotation ) {
 					send( { kind: 'abort', rotationId: message.rotationId } );
@@ -335,11 +348,11 @@ export function createRoomRotation(
 		provider.on( 'connection-close', onConnectionClose );
 
 		const onUpdate = ( _update: Uint8Array, origin: unknown ): void => {
-			if (
-				origin !== provider &&
-				! NON_EDIT_ORIGINS.has( origin ) &&
-				( replaced || ! provider.synced )
-			) {
+			if ( origin === provider || NON_EDIT_ORIGINS.has( origin ) ) {
+				return;
+			}
+			edited = true;
+			if ( replaced || ! provider.synced ) {
 				unsyncedEdits = true;
 			}
 		};

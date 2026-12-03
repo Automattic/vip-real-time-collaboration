@@ -69,18 +69,19 @@ function setup( replace: DocumentRotation[ 'replace' ] ) {
 		{ reconnect: () => calls.push( 'reconnect' ), stop: () => calls.push( 'stop' ) }
 	);
 	const Socket = rotation.wrapWebSocketClass( RecordingSocket as unknown as typeof WebSocket );
-	const socket = new ( Socket as unknown as new () => RecordingSocket )();
+	const connect = () => new ( Socket as unknown as new () => RecordingSocket )();
+	const socket = connect();
 	const provider = createProvider();
 	rotation.attach( provider as unknown as WebsocketProvider );
 
 	/** The hello that the next message of the connection sends, if any. */
-	const nextHello = (): ClientRotationMessage | null => {
+	const nextHello = ( on: RecordingSocket = socket ): ClientRotationMessage | null => {
 		RecordingSocket.sent = [];
-		socket.send( new Uint8Array( [ 0 ] ) );
+		on.send( new Uint8Array( [ 0 ] ) );
 		const first = RecordingSocket.sent[ 0 ] as Uint8Array;
 		return first[ 0 ] === ROTATION_MESSAGE_TYPE ? decodeClientRotationMessage( first ) : null;
 	};
-	return { doc, hooks, calls, provider, socket, nextHello };
+	return { doc, hooks, calls, provider, socket, connect, nextHello };
 }
 
 const replaceMessage = ( rotationId: number, missed: Uint8Array | null = null ) =>
@@ -103,6 +104,8 @@ describe( 'document rotation client', () => {
 			unsyncedEdits: false,
 			generation: 0,
 			generationId: 0,
+			edited: false,
+			roomInstance: 0,
 		} );
 
 		deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId: 7 } ) );
@@ -119,6 +122,8 @@ describe( 'document rotation client', () => {
 			unsyncedEdits: true,
 			generation: 0,
 			generationId: 0,
+			edited: false,
+			roomInstance: 0,
 		} );
 
 		// The server sends the document again, to the stale client.
@@ -198,6 +203,8 @@ describe( 'document rotation client', () => {
 			unsyncedEdits: false,
 			generation: 3,
 			generationId: 42,
+			edited: false,
+			roomInstance: 0,
 		} );
 		assert.strictEqual( nextHello(), null );
 
@@ -226,5 +233,27 @@ describe( 'document rotation client', () => {
 		assert.strictEqual( ( nextHello() as { unsyncedEdits: boolean } ).unsyncedEdits, false );
 		edit( 'gutenberg' );
 		assert.strictEqual( nextHello(), null );
+	} );
+
+	it( 'tells the server the room instance it reached last, and whether this tab edited', () => {
+		const { doc, provider, connect, nextHello } = setup( () => Promise.resolve() );
+		// Each connection starts with a hello.
+		const hello = () => {
+			const { edited, roomInstance } = nextHello( connect() ) as {
+				edited: boolean;
+				roomInstance: number;
+			};
+			return { edited, roomInstance };
+		};
+		assert.deepStrictEqual( hello(), { edited: false, roomInstance: 0 } );
+
+		deliver( provider, encodeServerRotationMessage( { kind: 'welcome', roomInstance: 77 } ) );
+		// Changes from the server and the sync manager are not edits.
+		doc.transact( () => doc.getMap( 'document' ).set( 'title', 'a' ), provider );
+		doc.transact( () => doc.getMap( 'document' ).set( 'title', 'b' ), 'syncManager' );
+		assert.deepStrictEqual( hello(), { edited: false, roomInstance: 77 } );
+
+		doc.transact( () => doc.getMap( 'document' ).set( 'title', 'c' ), 'gutenberg' );
+		assert.deepStrictEqual( hello(), { edited: true, roomInstance: 77 } );
 	} );
 } );

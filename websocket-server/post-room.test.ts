@@ -54,8 +54,6 @@ function generationIdOf( doc: Y.Doc ): number {
 	return typeof id === 'number' ? id : 0;
 }
 
-let nextGenerationId = 1;
-
 /** What Gutenberg's `rebuildCrdtDoc` does for this test's schema. */
 function rebuild( doc: Y.Doc ): Uint8Array {
 	const target = new Y.Doc();
@@ -73,7 +71,6 @@ function rebuild( doc: Y.Doc ): Uint8Array {
 		const state = target.getMap( 'state' );
 		doc.getMap( 'state' ).forEach( ( value, key ) => state.set( key, value ) );
 		state.set( 'generation', ( generationOf( doc ) ?? 0 ) + 1 );
-		state.set( 'generationId', nextGenerationId++ );
 	} );
 	return Y.encodeStateAsUpdateV2( target );
 }
@@ -100,6 +97,10 @@ class Client {
 	/** Leave `replace` messages in the inbox, as if they were still on their way. */
 	public delayReplace = false;
 	public holding = false;
+	/** From the server's `welcome`. */
+	public roomInstance = 0;
+	/** This client changed its current document. */
+	public edited = false;
 	private held: Array< () => void > = [];
 	private readonly inbox: Uint8Array[] = [];
 	private readonly onUpdate = ( update: Uint8Array, origin: unknown ) => {
@@ -154,6 +155,8 @@ class Client {
 				unsyncedEdits: this.options.unsyncedEdits ?? false,
 				generation: generationOf( this.doc ),
 				generationId: generationIdOf( this.doc ),
+				edited: this.edited,
+				roomInstance: this.roomInstance,
 			} )
 		);
 	}
@@ -170,6 +173,7 @@ class Client {
 
 	/** Edit the text, or hold the edit while holding. */
 	public type( text: string ): void {
+		this.edited = true;
 		const edit = () =>
 			this.doc.transact( () => {
 				const record = this.doc.getMap( 'document' );
@@ -189,6 +193,7 @@ class Client {
 
 	/** Make many small edits at different places, to grow the history. */
 	public churn( rounds: number ): void {
+		this.edited = true;
 		for ( let round = 0; round < rounds; round++ ) {
 			this.doc.transact( () => {
 				const record = this.doc.getMap( 'document' );
@@ -256,6 +261,10 @@ class Client {
 	}
 
 	private handleRotation( message: ServerRotationMessage ): void {
+		if ( message.kind === 'welcome' ) {
+			this.roomInstance = message.roomInstance;
+			return;
+		}
 		this.received.push( message );
 		switch ( message.kind ) {
 			case 'hold':
@@ -281,6 +290,7 @@ class Client {
 				const doc = new Y.Doc();
 				Y.applyUpdateV2( doc, message.update );
 				this.doc = doc;
+				this.edited = false;
 				this.connect();
 				this.applyHeld();
 				return;
@@ -913,35 +923,169 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( next.text(), 'Hello unsaved' );
 	} );
 
-	it( 'moves the room to a newer generation that arrives after an older one', () => {
+	it( 'replaces a tab of a newer generation with the room document after a restart, when it did not edit', () => {
 		const room = uniqueRoom();
 		// The server restarted, and a tab with the old document arrived first.
 		const oldDoc = new Y.Doc();
 		oldDoc.getMap( 'document' ).set( 'content', new Y.Text( 'old' ) );
 		const oldTab = client( room, {}, oldDoc );
 		settle();
-		assert.strictEqual( getPostRoomGeneration( room ) ?? 0, 0 );
 
 		const newDoc = new Y.Doc();
 		Y.applyUpdateV2( newDoc, rebuild( oldDoc ) );
-		( newDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 3, ' and new' );
+		newDoc.getMap( 'state' ).set( 'generationId', 7 );
 		const newTab = client( room, {}, newDoc );
 		settle();
 
-		assert.strictEqual( getPostRoomGeneration( room ), 1 );
-		assert.strictEqual( oldTab.closedByServer, true );
-		assert.strictEqual( newTab.text(), 'old and new' );
-
-		// The old tab subscribes again and gets the newer document.
-		clients.delete( oldTab );
-		const returning = client( room, {}, oldDoc );
-		settle();
-		assert.strictEqual( generationOf( returning.doc ), 1 );
-		assert.strictEqual( returning.text(), 'old and new' );
-		assert.strictEqual(
-			( getPostRoomDoc( room ) as Y.Doc ).getMap( 'document' ).get( 'content' )?.toString(),
-			'old and new'
+		// The room keeps its document. The newer tab gets it, as it has no
+		// edits that the room could miss.
+		assert.strictEqual( oldTab.closedByServer, false );
+		assert.deepStrictEqual( oldTab.received, [] );
+		assert.strictEqual( getPostRoomGeneration( room ), 0 );
+		assert.deepStrictEqual(
+			newTab.received.map( message => message.kind ),
+			[ 'hold', 'replace' ]
 		);
+		assert.strictEqual( newTab.text(), 'old' );
+		oldTab.type( ' and new' );
+		settle();
+		assert.strictEqual( newTab.text(), 'old and new' );
+	} );
+
+	it( 'does not let a client that lies about its generation disconnect or replace others', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		const generationId = generationIdOf( first.doc );
+		assert.ok( generationId > 0 );
+		const before = [ first.received.length, second.received.length ];
+
+		for ( const [ generation, id ] of [
+			[ 5, 3 ],
+			[ 0, 0 ],
+			[ 1, generationId + 1 ],
+		] ) {
+			const liar = new Y.Doc();
+			liar.getMap( 'document' ).set( 'content', new Y.Text( 'Lies' ) );
+			liar.getMap( 'state' ).set( 'generation', generation );
+			liar.getMap( 'state' ).set( 'generationId', id );
+			const lying = client( room, {}, liar );
+			settle();
+			if ( generation === 0 ) {
+				// It claims the document before the rotation, whose edits the
+				// room carries over, but not the generation keys it set.
+				assert.strictEqual( lying.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+			} else {
+				assert.strictEqual( lying.text(), 'Hello', `${ generation }:${ id }` );
+			}
+		}
+
+		assert.strictEqual( first.closedByServer, false );
+		assert.strictEqual( second.closedByServer, false );
+		assert.deepStrictEqual( [ first.received.length, second.received.length ], before );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		assert.strictEqual( first.text(), 'Hello' );
+		assert.strictEqual( second.text(), 'Hello' );
+	} );
+
+	it( 'refuses a sync update that changes the generation keys, and leaves the room document as it was', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const other = client( room );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		await run( 100 );
+		const generationId = generationIdOf( first.doc );
+		const roomDoc = () => getPostRoomDoc( room ) as Y.Doc;
+
+		for ( const change of [
+			( doc: Y.Doc ) => doc.getMap( 'state' ).set( 'generation', 0 ),
+			( doc: Y.Doc ) => doc.getMap( 'state' ).set( 'generationId', 1 ),
+			( doc: Y.Doc ) => doc.getMap( 'state' ).delete( 'generation' ),
+		] ) {
+			const attacker = client( room );
+			settle();
+			assert.strictEqual( attacker.text(), 'Hello' );
+			change( attacker.doc );
+			settle();
+			assert.strictEqual( attacker.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+			assert.strictEqual( generationOf( roomDoc() ), 1 );
+			assert.strictEqual( generationIdOf( roomDoc() ), generationId );
+			assert.strictEqual( generationOf( other.doc ), 1 );
+			assert.strictEqual( generationIdOf( other.doc ), generationId );
+		}
+		assert.strictEqual( other.closedByServer, false );
+
+		// Other state keys stay editable.
+		first.doc.getMap( 'state' ).set( 'savedAt', 1 );
+		settle();
+		assert.strictEqual( first.closedByServer, false );
+		assert.strictEqual( other.doc.getMap( 'state' ).get( 'savedAt' ), 1 );
+	} );
+
+	it( 'converges after a restart without losing edits', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		first.type( 'Hello' );
+		first.churn( 200 );
+		await run( 100 );
+		first.type( ' one' );
+		second.type( ' two' );
+		settle();
+		first.disconnect();
+		second.disconnect();
+
+		// The server restarts. Both tabs edit meanwhile, and come back.
+		deleteAllPostRoomsForTests();
+		first.type( ' three' );
+		second.type( ' four' );
+		first.connect();
+		second.connect();
+		settle();
+		assert.strictEqual( first.closedByServer, false );
+		assert.strictEqual( second.closedByServer, false );
+		assert.strictEqual( first.text(), second.text() );
+		for ( const part of [ ' one', ' two', ' three', ' four' ] ) {
+			assert.ok( first.text().includes( part ), first.text() );
+		}
+	} );
+
+	it( 'keeps the edits of a tab that got the new document just before a restart, until the user reloads', async () => {
+		const room = uniqueRoom();
+		const replaced = client( room );
+		const behind = client( room );
+		replaced.type( 'Hello' );
+		replaced.churn( 200 );
+		// The restart takes the second tab's `replace` with it.
+		behind.delayReplace = true;
+		await run( 100 );
+		replaced.type( ' after' );
+		settle();
+		replaced.disconnect();
+		behind.disconnect();
+		behind.delayReplace = false;
+		clients.delete( behind );
+
+		deleteAllPostRoomsForTests();
+		// The tab of the older generation arrives first.
+		const returning = client( room, {}, behind.doc );
+		settle();
+		returning.type( ' before' );
+		settle();
+		replaced.connect();
+		settle();
+
+		// The room keeps its document and the edit made on it. The other tab
+		// keeps its edit until the user reloads.
+		assert.strictEqual( replaced.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+		assert.strictEqual( replaced.text(), 'Hello after' );
+		assert.strictEqual( returning.closedByServer, false );
+		assert.strictEqual( returning.text(), 'Hello before' );
 	} );
 
 	it( 'closes a tab with another document of the same generation, instead of merging them', async () => {
@@ -989,32 +1133,6 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( tab.received.length, received );
 		assert.strictEqual( tab.text(), 'Hello from A' );
 		assert.strictEqual( other.text(), 'Hello from C' );
-	} );
-
-	it( 'keeps an edited room on its document when a newer generation arrives', () => {
-		const room = uniqueRoom();
-		// The server restarted, and a tab with the old document arrived first.
-		const oldDoc = new Y.Doc();
-		oldDoc.getMap( 'document' ).set( 'content', new Y.Text( 'old' ) );
-		const oldTab = client( room, {}, oldDoc );
-		settle();
-		oldTab.type( ' typed' );
-		settle();
-
-		const newDoc = new Y.Doc();
-		Y.applyUpdateV2( newDoc, rebuild( oldDoc ) );
-		const newTab = client( room, {}, newDoc );
-		settle();
-
-		// The edit exists only in the room and the old tab. The newer tab
-		// keeps its document until the user reloads.
-		assert.strictEqual( newTab.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
-		assert.strictEqual( oldTab.closedByServer, false );
-		assert.strictEqual( getPostRoomGeneration( room ), 0 );
-		assert.strictEqual(
-			( getPostRoomDoc( room ) as Y.Doc ).getMap( 'document' ).get( 'content' )?.toString(),
-			'old typed'
-		);
 	} );
 
 	it( 'waits for the cooldown after a failed attempt', async () => {

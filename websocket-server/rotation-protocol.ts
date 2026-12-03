@@ -7,21 +7,25 @@
  *
  * Client to server:
  * - hello:   [varuint flags][varuint generation + 1, or 0 for an empty document]
- *            [varuint generationId, or 0 for a document never rebuilt]
- *            Sent before the first other message of a connection, and again
- *            whenever the client's document generation or flags change. Two
- *            documents of the same generation are the same document only
- *            when their generation IDs match too: a room that lost its state
- *            can rotate the same document again, to a different document
- *            with the same generation number.
- *            Flags: `CAPABILITY_ROTATION`, and `HELLO_UNSYNCED_EDITS` (only
- *            with `CAPABILITY_ROTATION`).
+ *            [varuint generationId, or 0 for a document never rotated]
+ *            [varuint roomInstance, or 0] Sent before the first other message
+ *            of a connection, and again whenever the client's document
+ *            generation or flags change. The server gives each rotated
+ *            document a random generation ID: two documents are the same
+ *            document only when generation and ID match, as a room that lost
+ *            its state can rotate the same document again. `roomInstance` is
+ *            the one that the client last got in `welcome` for this room.
+ *            Flags: `CAPABILITY_ROTATION`, and, only with it,
+ *            `HELLO_UNSYNCED_EDITS` and `HELLO_EDITED`.
  * - held:    [varuint rotationId] The client holds its local edits. 0 answers the
  *            hold of a stale client, and the server ignores it.
  * - rebuilt: [varuint rotationId][varUint8Array update] The leader's rebuilt document (Yjs V2 update).
  * - abort:   [varuint rotationId] The client cannot take part. The server ignores 0.
  *
  * Server to client:
+ * - welcome: [varuint roomInstance] Sent when a connection joins the room's
+ *            document. The room has a new random instance after it lost its
+ *            state.
  * - hold:    [varuint rotationId, 0 for a stale client] A stale client holds
  *            until `replace` with rotation ID 0, or until its connection closes.
  * - rebuild: [varuint rotationId] Sent to the leader only.
@@ -52,6 +56,12 @@ export const CAPABILITY_ROTATION = 1;
 export const HELLO_UNSYNCED_EDITS = 2;
 
 /**
+ * The client changed its current document, so a server that did not have
+ * that document since then may not have those edits.
+ */
+export const HELLO_EDITED = 4;
+
+/**
  * Room close code for a client that cannot follow the room to its current
  * document, for example a client without rotation in a rotated room, or a
  * client whose offline edits the room cannot merge. Clients do not subscribe
@@ -70,14 +80,17 @@ export type ClientRotationMessage =
 			capabilities: number;
 			unsyncedEdits: boolean;
 			generation: number | null;
-			/** The ID that the rebuild gave the document, or 0. */
+			/** The ID that the server gave the rotated document, or 0. */
 			generationId: number;
+			edited: boolean;
+			roomInstance: number;
 	  }
 	| { kind: 'held'; rotationId: number }
 	| { kind: 'rebuilt'; rotationId: number; update: Uint8Array }
 	| { kind: 'abort'; rotationId: number };
 
 export type ServerRotationMessage =
+	| { kind: 'welcome'; roomInstance: number }
 	| { kind: 'hold'; rotationId: number }
 	| { kind: 'rebuild'; rotationId: number }
 	| {
@@ -90,7 +103,7 @@ export type ServerRotationMessage =
 	| { kind: 'release'; rotationId: number };
 
 const CLIENT_KINDS = { hello: 0, held: 1, rebuilt: 2, abort: 3 } as const;
-const SERVER_KINDS = { hold: 10, rebuild: 11, replace: 12, release: 13 } as const;
+const SERVER_KINDS = { hold: 10, rebuild: 11, replace: 12, release: 13, welcome: 14 } as const;
 
 export class RotationProtocolError extends Error {
 	public constructor( message: string ) {
@@ -149,6 +162,11 @@ function readRotationId( decoder: decoding.Decoder ): number {
 	return rotationId;
 }
 
+/** Whether a set of flags has this one, a power of two. */
+function hasFlag( flags: number, flag: number ): boolean {
+	return Math.floor( flags / flag ) % 2 === 1;
+}
+
 function startDecoding( payload: Uint8Array ): { decoder: decoding.Decoder; kind: number } {
 	const decoder = decoding.createDecoder( payload );
 	if ( readCheckedVarUint( decoder ) !== ROTATION_MESSAGE_TYPE ) {
@@ -170,11 +188,10 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 	switch ( kind ) {
 		case CLIENT_KINDS.hello: {
 			const flags = readCheckedVarUint( decoder );
-			// Unsynced edits matter only to a client that can rotate. Any other value is unknown.
+			// Edits matter only to a client that can rotate. Any other value is unknown.
 			if (
-				flags !== 0 &&
-				flags !== CAPABILITY_ROTATION &&
-				flags !== CAPABILITY_ROTATION + HELLO_UNSYNCED_EDITS
+				( flags !== 0 && ! hasFlag( flags, CAPABILITY_ROTATION ) ) ||
+				flags > CAPABILITY_ROTATION + HELLO_UNSYNCED_EDITS + HELLO_EDITED
 			) {
 				throw new RotationProtocolError( 'Unknown capability' );
 			}
@@ -182,9 +199,11 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 			message = {
 				kind: 'hello',
 				capabilities: flags === 0 ? 0 : CAPABILITY_ROTATION,
-				unsyncedEdits: flags === CAPABILITY_ROTATION + HELLO_UNSYNCED_EDITS,
+				unsyncedEdits: hasFlag( flags, HELLO_UNSYNCED_EDITS ),
 				generation: generationPlusOne === 0 ? null : generationPlusOne - 1,
 				generationId: readCheckedVarUint( decoder ),
+				edited: hasFlag( flags, HELLO_EDITED ),
+				roomInstance: readCheckedVarUint( decoder ),
 			};
 			break;
 		}
@@ -213,6 +232,9 @@ export function readServerRotationMessage( decoder: decoding.Decoder ): ServerRo
 	const kind = readCheckedVarUint( decoder );
 	let message: ServerRotationMessage;
 	switch ( kind ) {
+		case SERVER_KINDS.welcome:
+			message = { kind: 'welcome', roomInstance: readCheckedVarUint( decoder ) };
+			break;
 		case SERVER_KINDS.hold:
 			message = { kind: 'hold', rotationId: readCheckedVarUint( decoder ) };
 			break;
@@ -260,10 +282,13 @@ export function encodeClientRotationMessage( message: ClientRotationMessage ): U
 		case 'hello':
 			encoding.writeVarUint(
 				encoder,
-				message.capabilities + ( message.unsyncedEdits ? HELLO_UNSYNCED_EDITS : 0 )
+				message.capabilities +
+					( message.unsyncedEdits ? HELLO_UNSYNCED_EDITS : 0 ) +
+					( message.edited ? HELLO_EDITED : 0 )
 			);
 			encoding.writeVarUint( encoder, message.generation === null ? 0 : message.generation + 1 );
 			encoding.writeVarUint( encoder, message.generationId );
+			encoding.writeVarUint( encoder, message.roomInstance );
 			break;
 		case 'rebuilt':
 			encoding.writeVarUint( encoder, message.rotationId );
@@ -279,6 +304,10 @@ export function encodeClientRotationMessage( message: ClientRotationMessage ): U
 
 export function encodeServerRotationMessage( message: ServerRotationMessage ): Uint8Array {
 	const encoder = writeHeader( SERVER_KINDS[ message.kind ] );
+	if ( message.kind === 'welcome' ) {
+		encoding.writeVarUint( encoder, message.roomInstance );
+		return encoding.toUint8Array( encoder );
+	}
 	encoding.writeVarUint( encoder, message.rotationId );
 	if ( message.kind === 'replace' ) {
 		encoding.writeVarUint( encoder, message.generation );

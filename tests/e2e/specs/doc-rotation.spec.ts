@@ -50,6 +50,7 @@ const SERVER_KINDS: Record< number, string > = {
 	11: 'rebuild',
 	12: 'replace',
 	13: 'release',
+	14: 'welcome',
 };
 const CLIENT_KINDS: Record< number, string > = {
 	0: 'hello',
@@ -1290,7 +1291,6 @@ test.describe( 'Document rotation', () => {
 		[ 'cut', 'replace', 'b' ],
 		[ 'cut', 'replace', 'a' ],
 		[ 'restart', 'rebuild', 'a' ],
-		[ 'restart', 'replace', 'b' ],
 		[ 'crash', 'hold', 'b' ],
 		[ 'crash', 'rebuild', 'a' ],
 		[ 'crash', 'replace', 'b' ],
@@ -1350,6 +1350,57 @@ test.describe( 'Document rotation', () => {
 			expect( await expectSameContent( [ a, b, fresh ] ) ).toBe( content );
 		} );
 	}
+
+	test( 'asks a tab to reload, keeping its content, when the server restarts before it got the new document', async ( {
+		browser,
+		page,
+	} ) => {
+		test.skip( ! WS_RESTART_COMMAND, 'Set WS_RESTART_COMMAND to restart the WebSocket server.' );
+		const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+		// B's new document stays on its way until the server restarts, and B
+		// stays offline until A filled the new room with its document.
+		b.tap.latency = ( direction, kind ) =>
+			direction === 'in' && kind === 'replace' ? 60_000 : 0;
+		let restart: Promise< void > | null = null;
+		b.tap.onEvent = ( direction, kind ) => {
+			if ( direction === 'in' && kind === 'replace' && ! restart ) {
+				b.tap.blocked = true;
+				restart = run( WS_RESTART_COMMAND as string );
+			}
+		};
+		await churn( a, 0, 400 );
+		await waitForEvent( b, 'in', 'hold' );
+		// A's changes cleared B's selection.
+		await clickParagraph( b, 'Beta paragraph.' );
+		await b.page.keyboard.type( ' typed while held', { delay: 20 } );
+		await expect.poll( () => restart !== null, { timeout: ROTATION_WAIT_MS } ).toBe( true );
+		await restart;
+		const welcomes = count( a.tap, 'in', 'welcome' );
+		await expect
+			.poll( () => count( a.tap, 'in', 'welcome' ), { timeout: ROTATION_WAIT_MS } )
+			.toBeGreaterThan( welcomes );
+		await a.page.waitForTimeout( 2000 );
+		b.tap.onEvent = undefined;
+		b.tap.latency = undefined;
+		b.tap.blocked = false;
+
+		// The restarted room has A's document, which may not have B's held
+		// edits. B keeps them in the editor, and asks the user to reload.
+		await expect( b.page.getByText( /refresh the page/i ) ).toBeVisible( { timeout: 60_000 } );
+		const kept = await contentOf( b );
+		expect( occurrences( kept, 'typed while held' ) ).toBe( 1 );
+		expect( occurrences( kept, 'Churned paragraph.' ) ).toBe( 1 );
+
+		// A keeps editing, and a new tab loads what the server has.
+		await clickParagraph( a, 'Gamma paragraph.' );
+		await a.page.keyboard.type( ' after the restart', { delay: 20 } );
+		await expectNoDisconnectNotice( a );
+		const fresh = await openEditor( 'fresh', a.context, postId );
+		const content = await expectSameContent( [ a, fresh ] );
+		expect( occurrences( content, 'after the restart' ) ).toBe( 1 );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		expect( occurrences( content, 'Beta paragraph.' ) ).toBe( 1 );
+	} );
 
 	test( 'releases everyone when the leader tab is frozen, and the leader catches up', async ( {
 		browser,

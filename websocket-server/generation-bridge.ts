@@ -102,7 +102,8 @@ export class GenerationBridge {
 	public readonly generation: number;
 	/** The generation ID of the old document. */
 	public readonly generationId: number;
-	private readonly oldDoc: Y.Doc;
+	/** A copy of the old document, kept up to date with the bridged edits. */
+	public readonly oldDoc: Y.Doc;
 	private readonly newDoc: Y.Doc;
 	private readonly segments = new Map< number, Segment[] >();
 	/** Items visited by the current update. See `MAX_BRIDGE_STEPS`. */

@@ -3,26 +3,32 @@
  * with a smaller, rebuilt one while clients stay connected ("rotation").
  *
  * Each room has a generation. A rebuilt document has the next generation,
- * and a random generation ID, and Yjs must never merge two different
- * documents, because it would keep the content of both. So the room checks
- * the generation of each client before it lets the client's sync messages
- * reach the document. Two documents of the same generation are the same only
- * when their generation IDs match: after the room lost its state (a server
+ * and a random generation ID that the server writes into it, and Yjs must
+ * never merge two different documents, because it would keep the content of
+ * both. So the room checks the generation of each client before it lets the
+ * client's sync messages reach the document. Two documents are the same only
+ * when generation and ID match: after the room lost its state (a server
  * restart, a worker failure or an expired room), it can rotate the same
  * document again, to another document with the same number.
+ *
+ * The room's document is the authority. A client's word changes only what
+ * that client gets:
  *
  * - A client says its generation in a `hello` message before its first other
  *   message, and again when the generation changes. A client without `hello`
  *   (an older plugin) has no known generation and cannot rotate.
- * - A client with an older generation is stale. The server sends it the
- *   current document to replace its own, and ignores its sync messages.
- * - A client with the room's generation but another generation ID has a
- *   different document. It is closed for reload, as nothing can merge them.
- * - A client with a newer generation (the server restarted and an older tab
- *   arrived first) moves the room to a new, empty document. The server closes
- *   the other connections, and they come back as stale clients. When a
- *   client already changed the room's document, which may then have edits
- *   that exist nowhere else, the newer client is closed for reload instead.
+ * - A room that has no generation yet (a new room, or one that lost its
+ *   state) takes it from the first client with content, as y-websocket takes
+ *   the content itself from the first client.
+ * - A client with another document (an older, newer or different generation)
+ *   is stale. The server sends it the current document to replace its own,
+ *   and ignores its sync messages. A stale client that may have edits the
+ *   room does not have is closed with `ROOM_DOCUMENT_REPLACED_CLOSE_CODE`
+ *   instead, and keeps them until the user reloads: one that says it has
+ *   unsynced edits, or one that edited its document and last synced with an
+ *   earlier instance of the room (`welcome`).
+ * - No client can change the generation keys of the room's document. An
+ *   update that would is refused, and its connection closed.
  *
  * A rotation starts when the room's document grows past a size threshold and
  * every connection can rotate:
@@ -48,14 +54,14 @@
  * before the replacement arrived) or from a client that was offline, are
  * applied to it and made again on the current document. A stale client of
  * that generation first gets the bridge's sync step 1, and gets `replace`
- * after its sync step 2. A stale client that the room cannot bridge, and that
- * says it has unsynced edits, is closed with `ROOM_DOCUMENT_REPLACED_CLOSE_CODE`
- * instead of losing them, as are clients that cannot rotate.
+ * after its sync step 2. Clients that cannot rotate are closed with
+ * `ROOM_DOCUMENT_REPLACED_CLOSE_CODE` in a rotated room.
  */
 
 import { docs, getYDoc, setupWSConnection } from '@y/websocket-server/utils';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
+import { randomInt } from 'node:crypto';
 import * as Y from 'yjs';
 
 import { BridgeError, GenerationBridge } from './generation-bridge';
@@ -79,7 +85,13 @@ const RECORD_MAP_KEY = 'document';
 const STATE_MAP_KEY = 'state';
 const GENERATION_KEY = 'generation';
 const GENERATION_ID_KEY = 'generationId';
-const MAX_GENERATION_ID = 0xffffffff;
+/** State keys that only the server writes, at a rotation. */
+const PROTECTED_STATE_KEYS = new Set( [ GENERATION_KEY, GENERATION_ID_KEY ] );
+
+/** A random ID from 1 to 2^32 - 1, which fits the protocol's varuints. */
+function randomId(): number {
+	return randomInt( 1, 0xffffffff );
+}
 const MAX_REBUILD_ATTEMPTS = 3;
 // A document made for a rotation waits this long for its first connection.
 const ORPHAN_DOC_TIMEOUT = 60_000;
@@ -176,6 +188,10 @@ interface PostConnection {
 	generation: number | null | undefined;
 	/** The generation ID from the client's hello, or 0. */
 	generationId: number;
+	/** The client said that it edited its current document. */
+	edited: boolean;
+	/** The room instance that the client last synced with, from its hello. */
+	roomInstance: number;
 	socket: RoomWebSocket | null;
 	holdSent: boolean;
 	held: boolean;
@@ -203,13 +219,10 @@ interface PostRoom {
 	epoch: number;
 	/** The generation of the room's document. `undefined` until a client with content joins. */
 	generation: number | undefined;
-	/** The ID of the room's generation, or 0 for a document never rebuilt. */
+	/** The ID of the room's generation, or 0 for a document never rotated. */
 	generationId: number;
-	/**
-	 * A client changed the room's document after it had content. The room
-	 * then keeps its document, which may have edits that exist nowhere else.
-	 */
-	edited: boolean;
+	/** Random for each room object, so a client can tell that the room lost its state. */
+	readonly instance: number;
 	readonly connections: Set< PostConnection >;
 	rotation: Rotation | null;
 	/** Grows with each document update, and is set to the measured size after a check. */
@@ -272,7 +285,7 @@ function getRoom( name: string ): PostRoom {
 			epoch: 0,
 			generation: undefined,
 			generationId: 0,
-			edited: false,
+			instance: randomId(),
 			connections: new Set(),
 			rotation: null,
 			sizeEstimate: 0,
@@ -392,6 +405,8 @@ function attach( room: PostRoom, connection: PostConnection ): void {
 	} );
 	connection.socket = socket;
 	connection.state = 'attached';
+	// Before any document update, so that the client knows which room has its edits.
+	sendRotation( room, connection, { kind: 'welcome', roomInstance: room.instance } );
 	// `setupWSConnection` reads the request only when no document name is given.
 	setupWSConnection( socket as unknown as WebSocket, {} as IncomingMessage, {
 		docName: docName( room ),
@@ -533,24 +548,12 @@ function admit( room: PostRoom, connection: PostConnection ): void {
 		attach( room, connection );
 		return;
 	}
-	if ( generation === roomGeneration ) {
-		if ( connection.generationId !== room.generationId ) {
-			closeForReload( room, connection, 'other_document_of_same_generation' );
-			return;
-		}
+	if ( generation === roomGeneration && connection.generationId === room.generationId ) {
 		attach( room, connection );
 		return;
 	}
-	if ( generation < roomGeneration ) {
-		replaceStaleClient( room, connection );
-		return;
-	}
-	if ( room.edited ) {
-		// The room's document may have edits that the newer one does not.
-		closeForReload( room, connection, 'newer_generation_in_edited_room' );
-		return;
-	}
-	moveToNewerGeneration( room, connection, generation );
+	// Another document: older, newer, or another rotation of the same one.
+	replaceStaleClient( room, connection );
 }
 
 /** Whether the room's bridge carries edits of the connection's document. */
@@ -594,9 +597,10 @@ function replaceStaleClient( room: PostRoom, connection: PostConnection ): void 
 		closeForReload( room, connection, 'stale_client_with_unsynced_edits' );
 		return;
 	}
-	if ( room.bridge?.generation === connection.generation ) {
-		// Another document of the bridged generation, which the room never had.
-		closeForReload( room, connection, 'other_document_of_same_generation' );
+	if ( connection.edited && connection.roomInstance !== room.instance ) {
+		// It synced its edits with a room that lost its state, so this room
+		// may not have them.
+		closeForReload( room, connection, 'stale_client_edited_elsewhere' );
 		return;
 	}
 	holdStaleClient( room, connection );
@@ -639,6 +643,14 @@ function bridgeSyncMessage(
 	if ( ! bridge || ! canBridge( room, connection ) ) {
 		return false;
 	}
+	if ( changesGenerationState( bridge.oldDoc, payload ) ) {
+		// Only the room sets the generation keys.
+		log( 'warn', 'doc_rotation_bridge_failed', {
+			room: room.name,
+			reason: 'generation_state_change',
+		} );
+		return false;
+	}
 	let bytes: number;
 	try {
 		const decoder = decoding.createDecoder( payload );
@@ -663,7 +675,6 @@ function bridgeSyncMessage(
 		}
 		return false;
 	}
-	room.edited = true;
 	noteGrowth( room, bytes );
 	return true;
 }
@@ -691,34 +702,6 @@ function receiveBridged( room: PostRoom, connection: PostConnection, payload: Ui
 		}
 	}
 	sendReplacement( room, connection );
-}
-
-function moveToNewerGeneration(
-	room: PostRoom,
-	connection: PostConnection,
-	generation: number
-): void {
-	log( 'warn', 'post_room_newer_generation', {
-		room: room.name,
-		from: room.generation,
-		to: generation,
-	} );
-	if ( room.rotation ) {
-		abortRotation( room, 'newer_generation' );
-	}
-	for ( const other of Array.from( room.connections ) ) {
-		if ( other !== connection && other.state === 'attached' ) {
-			// The client subscribes again and is then stale.
-			closeConnection( room, other, true );
-		}
-	}
-	detach( connection );
-	room.epoch += 1;
-	room.generation = generation;
-	room.generationId = connection.generationId;
-	room.sizeEstimate = 0;
-	room.nextCheckBytes = 0;
-	attach( room, connection );
 }
 
 function replaceWaitingClients( room: PostRoom ): void {
@@ -917,7 +900,7 @@ function handleRebuilt(
 	let problem: string | null;
 	try {
 		Y.applyUpdateV2( rebuilt, update );
-		problem = compareRebuilt( oldDoc, rebuilt, nextGeneration, room.generationId );
+		problem = compareRebuilt( oldDoc, rebuilt, nextGeneration );
 	} catch {
 		problem = 'invalid_update';
 	} finally {
@@ -950,6 +933,18 @@ function handleAbort( room: PostRoom, connection: PostConnection, rotationId: nu
 	}
 }
 
+/** The rebuilt document, with the generation ID that the server gave it. */
+function withGenerationId( update: Uint8Array, generationId: number ): Uint8Array {
+	const doc = new Y.Doc();
+	try {
+		Y.applyUpdateV2( doc, update );
+		doc.getMap( STATE_MAP_KEY ).set( GENERATION_ID_KEY, generationId );
+		return Y.encodeStateAsUpdateV2( doc );
+	} finally {
+		doc.destroy();
+	}
+}
+
 function commitRotation( room: PostRoom, update: Uint8Array, generation: number ): void {
 	const rotation = room.rotation as Rotation;
 	clearTimeout( rotation.timer );
@@ -958,6 +953,8 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	const previousDoc = currentDoc( room );
 	const previousGeneration = room.generation ?? 0;
 	const previousGenerationId = room.generationId;
+	const generationId = randomId();
+	const replacement = withGenerationId( update, generationId );
 	const connections = attachedConnections( room );
 	// Every client gets `replace` before any connection leaves the document,
 	// so that no client sees a collaborator leave. See the awareness states
@@ -967,7 +964,7 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 			kind: 'replace',
 			rotationId: rotation.id,
 			generation,
-			update,
+			update: replacement,
 			missed: missedUpdates( previousDoc, rotation, connection ),
 		} );
 	}
@@ -984,9 +981,9 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 
 	room.epoch += 1;
 	room.generation = generation;
+	room.generationId = generationId;
 	const doc = currentDoc( room );
-	Y.applyUpdateV2( doc, update );
-	room.generationId = doc.getMap( STATE_MAP_KEY ).get( GENERATION_ID_KEY ) as number;
+	Y.applyUpdateV2( doc, replacement );
 	startBridge( room, previousDoc, doc, previousGeneration, previousGenerationId );
 	const name = docName( room );
 	setTimeout( () => {
@@ -1178,12 +1175,7 @@ function valuesEqual( a: unknown, b: unknown ): boolean {
  * Check a rebuilt document against the room's. Returns null when the rebuilt
  * one has the same content and the next generation, otherwise the problem.
  */
-function compareRebuilt(
-	oldDoc: Y.Doc,
-	rebuilt: Y.Doc,
-	generation: number,
-	oldGenerationId: number
-): string | null {
+function compareRebuilt( oldDoc: Y.Doc, rebuilt: Y.Doc, generation: number ): string | null {
 	const roots = [ RECORD_MAP_KEY, STATE_MAP_KEY ];
 	if ( Array.from( rebuilt.share.keys() ).some( key => ! roots.includes( key ) ) ) {
 		return 'unexpected_root';
@@ -1194,15 +1186,6 @@ function compareRebuilt(
 	const rebuiltState = rebuilt.getMap( STATE_MAP_KEY );
 	if ( rebuiltState.get( GENERATION_KEY ) !== generation ) {
 		return 'wrong_generation';
-	}
-	const generationId = rebuiltState.get( GENERATION_ID_KEY );
-	if (
-		! Number.isInteger( generationId ) ||
-		( generationId as number ) < 1 ||
-		( generationId as number ) > MAX_GENERATION_ID ||
-		generationId === oldGenerationId
-	) {
-		return 'wrong_generation_id';
 	}
 	if ( ! valuesEqual( oldDoc.getMap( RECORD_MAP_KEY ), rebuilt.getMap( RECORD_MAP_KEY ) ) ) {
 		return 'content_mismatch';
@@ -1233,6 +1216,8 @@ function handleRotationMessage(
 				return;
 			}
 			connection.unsyncedEdits = message.unsyncedEdits;
+			connection.edited = message.edited;
+			connection.roomInstance = message.roomInstance;
 			const capable = message.capabilities === CAPABILITY_ROTATION;
 			const changed =
 				connection.state === 'pending' ||
@@ -1263,6 +1248,77 @@ function handleRotationMessage(
 		case 'abort':
 			handleAbort( room, connection, message.rotationId );
 	}
+}
+
+/**
+ * Whether a sync message would change the room document's generation keys,
+ * which only the server writes. Reads the update without applying it: new
+ * items that set a key of the state map, and deletions of the current value.
+ * A message that cannot be read changes nothing here; y-websocket-server
+ * handles it.
+ */
+function changesGenerationState( doc: Y.Doc, payload: Uint8Array ): boolean {
+	let decoded: ReturnType< typeof Y.decodeUpdate >;
+	try {
+		const decoder = decoding.createDecoder( payload );
+		decoding.readVarUint( decoder );
+		decoding.readVarUint( decoder );
+		decoded = Y.decodeUpdate( decoding.readVarUint8Array( decoder ) );
+	} catch {
+		return false;
+	}
+	const state = doc.share.get( STATE_MAP_KEY );
+	// The current value of each key, which a deletion must not reach.
+	for ( const key of PROTECTED_STATE_KEYS ) {
+		const item = state?._map.get( key );
+		const ranges = item ? decoded.ds.clients.get( item.id.client ) : undefined;
+		if (
+			item &&
+			! item.deleted &&
+			ranges?.some(
+				range => range.clock <= item.id.clock && item.id.clock < range.clock + range.len
+			)
+		) {
+			return true;
+		}
+	}
+	// New items, whose parent and key come from the item they follow when the
+	// update leaves them out. That item is in the update or in the document.
+	const updateItems = new Map< string, Y.Item >();
+	for ( const struct of decoded.structs ) {
+		if ( struct instanceof Y.Item ) {
+			updateItems.set( `${ struct.id.client }:${ struct.id.clock }`, struct );
+		}
+	}
+	const keyOf = ( item: Y.Item, depth: number ): string | null => {
+		if ( typeof item.parent === 'string' ) {
+			return item.parent === STATE_MAP_KEY ? item.parentSub : null;
+		}
+		if ( item.parent instanceof Y.AbstractType ) {
+			return item.parent === state ? item.parentSub : null;
+		}
+		const origin = item.origin ?? item.rightOrigin;
+		if ( item.parent !== null || origin === null || depth > updateItems.size ) {
+			// A nested type, or an item without a known place.
+			return null;
+		}
+		const inUpdate = updateItems.get( `${ origin.client }:${ origin.clock }` );
+		if ( inUpdate ) {
+			return keyOf( inUpdate, depth + 1 );
+		}
+		if ( origin.clock >= Y.getState( doc.store, origin.client ) ) {
+			return null;
+		}
+		const struct = Y.getItem( doc.store, origin );
+		return struct instanceof Y.Item ? keyOf( struct, depth + 1 ) : null;
+	};
+	return decoded.structs.some(
+		struct =>
+			struct instanceof Y.Item &&
+			// Items that the room already has change nothing.
+			struct.id.clock >= Y.getState( doc.store, struct.id.client ) &&
+			PROTECTED_STATE_KEYS.has( keyOf( struct, 0 ) ?? '' )
+	);
 }
 
 function receive( room: PostRoom, connection: PostConnection, payload: Uint8Array ): void {
@@ -1299,19 +1355,12 @@ function receive( room: PostRoom, connection: PostConnection, payload: Uint8Arra
 
 	const doc = currentDoc( room );
 	const wasEmpty = isEmptyDoc( doc );
-	let changed = false;
-	const onUpdate = (): void => {
-		changed = true;
-	};
-	doc.on( 'update', onUpdate );
-	try {
-		connection.socket.emit( 'message', payload, true );
-	} finally {
-		doc.off( 'update', onUpdate );
+	// The first client's document fills an empty room, generation keys and all.
+	if ( isSyncContent( payload ) && ! wasEmpty && changesGenerationState( doc, payload ) ) {
+		closeForReload( room, connection, 'generation_state_change' );
+		return;
 	}
-	if ( changed && ! wasEmpty ) {
-		room.edited = true;
-	}
+	connection.socket.emit( 'message', payload, true );
 	if ( isSyncContent( payload ) ) {
 		noteGrowth( room, payload.byteLength );
 		if ( wasEmpty && ! isEmptyDoc( doc ) ) {
@@ -1332,6 +1381,8 @@ export function createPostRoomConnection(
 		capable: false,
 		generation: undefined,
 		generationId: 0,
+		edited: false,
+		roomInstance: 0,
 		socket: null,
 		holdSent: false,
 		held: false,
