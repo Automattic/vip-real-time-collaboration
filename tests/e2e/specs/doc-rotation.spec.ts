@@ -269,6 +269,40 @@ async function expectNoDisconnectNotice( tab: Tab ): Promise< void > {
 	);
 }
 
+/** The names in the collaborators button, in their order. */
+function presenceOrder( tab: Tab ): Promise< string[] > {
+	return tab.page
+		.getByRole( 'button', { name: /Collaborators list/ } )
+		.locator( '[aria-label]' )
+		.evaluateAll( elements => elements.map( element => element.getAttribute( 'aria-label' ) ?? '' ) );
+}
+
+/** Record every join or leave notice of a tab from now on. */
+async function watchPresenceNotices( tab: Tab ): Promise< void > {
+	await tab.page.evaluate( () => {
+		const { select, subscribe } = ( window as any ).wp.data;
+		const seen: string[] = ( ( window as any ).__presenceNotices = [] );
+		// Notices that are already shown, from when the tabs opened. A new
+		// notice with the same ID is a new object.
+		const shown = new Set( select( 'core/notices' ).getNotices() );
+		subscribe( () => {
+			for ( const notice of select( 'core/notices' ).getNotices() ) {
+				const content = String( notice.content );
+				if (
+					/has (joined|left) the post/.test( content ) &&
+					! shown.has( notice ) &&
+					! seen.includes( content )
+				) {
+					seen.push( content );
+				}
+			}
+		} );
+	} );
+}
+
+const presenceNotices = ( tab: Tab ): Promise< string[] > =>
+	tab.page.evaluate( () => ( window as any ).__presenceNotices as string[] );
+
 async function expectPresence( tab: Tab, online: number ): Promise< void > {
 	await expect(
 		tab.page.getByRole( 'button', { name: `Collaborators list, ${ online } online` } )
@@ -412,6 +446,11 @@ test.describe( 'Document rotation', () => {
 		await c.page.keyboard.type( ' C before.' );
 		await expectSameContent( [ a, b, c ] );
 
+		const orders = await Promise.all( [ a, b, c ].map( presenceOrder ) );
+		for ( const tab of [ a, b, c ] ) {
+			await watchPresenceNotices( tab );
+		}
+
 		// B types in the second paragraph throughout the rotation.
 		await clickParagraph( b, 'Beta paragraph.' );
 		const rotatedBefore = await rotations( 'rotated' );
@@ -453,10 +492,13 @@ test.describe( 'Document rotation', () => {
 			.poll( () => readPersistedDoc( postId )?.generation, { timeout: 15_000 } )
 			.toBe( 1 );
 
-		// Presence survives, without a disconnect notice.
-		for ( const tab of [ a, b, c ] ) {
+		// Presence survives in the same order, without a disconnect notice,
+		// and nobody appeared to leave or join.
+		for ( const [ index, tab ] of [ a, b, c ].entries() ) {
 			await expectPresence( tab, 3 );
 			await expectNoDisconnectNotice( tab );
+			expect( await presenceOrder( tab ) ).toEqual( orders[ index ] );
+			expect( await presenceNotices( tab ) ).toEqual( [] );
 		}
 
 		// C undoes its own edit only, and redoes it.

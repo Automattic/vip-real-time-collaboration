@@ -874,16 +874,22 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 
 	const previousDoc = currentDoc( room );
 	const previousGeneration = room.generation ?? 0;
-	for ( const connection of attachedConnections( room ) ) {
-		connection.holdSent = false;
-		connection.held = false;
-		connection.holdStateVector = null;
+	const connections = attachedConnections( room );
+	// Every client gets `replace` before any connection leaves the document,
+	// so that no client sees a collaborator leave. See the awareness states
+	// that Gutenberg carries to the new document.
+	for ( const connection of connections ) {
 		sendRotation( room, connection, {
 			kind: 'replace',
 			rotationId: rotation.id,
 			generation,
 			update,
 		} );
+	}
+	for ( const connection of connections ) {
+		connection.holdSent = false;
+		connection.held = false;
+		connection.holdStateVector = null;
 		detach( connection );
 		connection.state = 'retired';
 		// It synced with the previous document, whatever it said before.
