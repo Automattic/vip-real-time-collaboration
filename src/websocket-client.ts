@@ -311,6 +311,23 @@ function setupRoomClientLimit(
 const openRooms = new Map< number, WebsocketProvider >();
 
 /**
+ * Add the connected rooms to a heartbeat payload. Defined at module level, so
+ * that the registered action does not keep the first room's provider alive.
+ *
+ * @param {Record<string, unknown>} data The heartbeat payload.
+ */
+function addToHeartbeat( data: Record< string, unknown > ): void {
+	const postIds = Array.from( openRooms, ( [ id, { wsconnected } ] ) => [ id, wsconnected ] )
+		.filter( ( [ _id, isConnected ] ) => isConnected )
+		.map( ( [ id ] ) => id );
+
+	// Add to heartbeat payload.
+	if ( postIds.length > 0 ) {
+		data[ ROOM_PRESENCE_HEARTBEAT_KEY ] = postIds;
+	}
+}
+
+/**
  * Report this tab's room on the heartbeat (see `@/utilities/room-presence`),
  * so server code can ask whether more than one person is editing the post.
  *
@@ -334,17 +351,6 @@ function setupRoomPresence(
 
 	// Report the connected rooms on every heartbeat. Registered once per page.
 	if ( ! hasAction( 'heartbeat.send', 'vip-rtc/room-presence' ) ) {
-		function addToHeartbeat( data: Record< string, unknown > ) {
-			const postIds = Array.from( openRooms, ( [ id, { wsconnected } ] ) => [ id, wsconnected ] )
-				.filter( ( [ _id, isConnected ] ) => isConnected )
-				.map( ( [ id ] ) => id );
-
-			// Add to heartbeat payload.
-			if ( postIds.length > 0 ) {
-				data[ ROOM_PRESENCE_HEARTBEAT_KEY ] = postIds;
-			}
-		}
-
 		addAction( 'heartbeat.send', 'vip-rtc/room-presence', addToHeartbeat );
 	}
 
