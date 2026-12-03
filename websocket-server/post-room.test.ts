@@ -4,7 +4,7 @@ import { setPersistence } from '@y/websocket-server/utils';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 // y-protocols comes with @y/websocket-server, as the server uses it.
 // eslint-disable-next-line import/no-extraneous-dependencies
 import * as syncProtocol from 'y-protocols/sync';
@@ -842,6 +842,40 @@ describe( 'post room document rotation', () => {
 		settle();
 		assert.strictEqual( first.text(), 'Hello!' );
 		assert.strictEqual( second.text(), 'Hello!' );
+	} );
+
+	it( 'logs dropped late updates once per connection, and closes a stale client with too large a backlog', async () => {
+		const warnings: string[] = [];
+		mock.method( console, 'warn', ( line: string ) => warnings.push( line ) );
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		first.type( 'Hello' );
+		settle();
+		const offlineDoc = new Y.Doc();
+		Y.applyUpdate( offlineDoc, Y.encodeStateAsUpdate( first.doc ) );
+		first.churn( 200 );
+		second.delayReplace = true;
+		await run( 100 );
+
+		// The stale client waits for its step 2 to be read.
+		const stale = client( room, { unsyncedEdits: true }, offlineDoc );
+		assert.ok( stale.inboxHas( 'hold' ) );
+		const large = new Uint8Array( 17 * 1024 * 1024 );
+		large.set( [ 0, 2 ] );
+		stale.send( large );
+		assert.strictEqual( stale.closedByServer, false );
+		stale.send( large );
+		assert.strictEqual( stale.closedByServer, true );
+		assert.ok( warnings.some( line => line.includes( 'stale_client_backlog_too_large' ) ) );
+
+		// Updates that the room cannot read, from a retired connection.
+		for ( let index = 0; index < 3; index++ ) {
+			second.send( Uint8Array.of( 0, 2, 3, 99, 99, 99 ) );
+		}
+		const dropped = warnings.filter( line => line.includes( 'doc_rotation_late_update_dropped' ) );
+		assert.strictEqual( dropped.length, 1 );
+		mock.restoreAll();
 	} );
 
 	it( 'closes a stale client with unsynced edits that it cannot bridge, so the user can reload', async () => {

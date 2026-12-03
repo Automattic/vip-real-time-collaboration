@@ -69,6 +69,7 @@ import { encodeFrame } from './room-frame';
 import { RoomWebSocket } from './room-websocket';
 import {
 	CAPABILITY_ROTATION,
+	MAX_ROTATION_UPDATE_BYTES,
 	ROOM_DOCUMENT_REPLACED_CLOSE_CODE,
 	RotationProtocolError,
 	decodeClientRotationMessage,
@@ -201,6 +202,9 @@ interface PostConnection {
 	unsyncedEdits: boolean;
 	/** Updates that a bridging connection sent before its sync step 2. */
 	bridgeBacklog: Uint8Array[];
+	bridgeBacklogBytes: number;
+	/** A late update of this retired connection could not be carried over. */
+	lateUpdateDropped: boolean;
 }
 
 interface Rotation {
@@ -588,6 +592,7 @@ function replaceStaleClient( room: PostRoom, connection: PostConnection ): void 
 		holdStaleClient( room, connection );
 		connection.state = 'bridging';
 		connection.bridgeBacklog = [];
+		connection.bridgeBacklogBytes = 0;
 		sendPayload( room, connection, encodeSyncStep1( room.bridge.stateVector() ) );
 		const timer = setTimeout( () => {
 			if ( connection.state === 'bridging' ) {
@@ -689,7 +694,10 @@ function bridgeSyncMessage(
 function receiveBridged( room: PostRoom, connection: PostConnection, payload: Uint8Array ): void {
 	if ( connection.state === 'retired' ) {
 		// Edits that left the client before it got `replace`, such as an undo.
-		if ( ! bridgeSyncMessage( room, connection, payload ) ) {
+		if ( ! bridgeSyncMessage( room, connection, payload ) && ! connection.lateUpdateDropped ) {
+			// Once per connection: the client sends nothing more once it has
+			// the new document.
+			connection.lateUpdateDropped = true;
 			log( 'warn', 'doc_rotation_late_update_dropped', { room: room.name } );
 		}
 		return;
@@ -697,10 +705,16 @@ function receiveBridged( room: PostRoom, connection: PostConnection, payload: Ui
 	if ( payload[ 1 ] !== SYNC_STEP_2 ) {
 		// An update that depends on the step 2 that is on its way.
 		connection.bridgeBacklog.push( payload );
+		connection.bridgeBacklogBytes += payload.byteLength;
+		if ( connection.bridgeBacklogBytes > MAX_ROTATION_UPDATE_BYTES ) {
+			log( 'warn', 'stale_client_backlog_too_large', { room: room.name } );
+			closeConnection( room, connection, true );
+		}
 		return;
 	}
 	const messages = [ payload, ...connection.bridgeBacklog ];
 	connection.bridgeBacklog = [];
+	connection.bridgeBacklogBytes = 0;
 	for ( const message of messages ) {
 		if ( ! bridgeSyncMessage( room, connection, message ) ) {
 			closeForReload( room, connection, 'stale_client_not_bridged' );
@@ -1398,6 +1412,8 @@ export function createPostRoomConnection(
 		holdSnapshot: null,
 		unsyncedEdits: false,
 		bridgeBacklog: [],
+		bridgeBacklogBytes: 0,
+		lateUpdateDropped: false,
 	};
 	room.connections.add( connection );
 
