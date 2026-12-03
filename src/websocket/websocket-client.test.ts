@@ -60,7 +60,8 @@ async function createProvider(
 
 async function createProviderFromCreator(
 	providerCreator: ProviderCreator,
-	objectId: string
+	objectId: string,
+	options: Partial< Parameters< ProviderCreator >[ 0 ] > = {}
 ): Promise< ProviderContext > {
 	const doc = new Yjs.Doc();
 	const awareness = new Awareness( doc );
@@ -70,6 +71,7 @@ async function createProviderFromCreator(
 		objectId,
 		ydoc: doc,
 		Y: Yjs,
+		...options,
 	} );
 	const statuses: ConnectionStatus[] = [];
 	result.on( 'status', status => statuses.push( status ) );
@@ -463,6 +465,32 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 				grant: 'grant-2',
 			},
 		] );
+	} );
+
+	it( 'keeps same-browser sync off only for rooms that can rotate', async () => {
+		const disableBc: boolean[] = [];
+		// Called below with an explicit provider receiver.
+		// eslint-disable-next-line @typescript-eslint/unbound-method
+		const originalConnect = WebsocketProvider.prototype.connect;
+		mock.method( WebsocketProvider.prototype, 'connect', function ( this: WebsocketProvider ) {
+			disableBc.push( ( this as unknown as { disableBc: boolean } ).disableBc );
+			return originalConnect.call( this );
+		} );
+		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+			fetchToken: () => Promise.resolve( 'grant' ),
+			waitBeforeRetry: async () => {},
+		} );
+		await createProviderFromCreator( providerCreator, '123' );
+		await createProviderFromCreator( providerCreator, '456', {
+			documentRotation: {
+				hold: () => {},
+				release: () => {},
+				rebuild: () => new Uint8Array(),
+				replace: () => Promise.resolve(),
+			},
+		} );
+		assert.deepStrictEqual( disableBc, [ false, true ] );
 	} );
 
 	it( 'gates real y-websocket open and initial sync send on subscribed', async () => {

@@ -382,9 +382,6 @@ export function createWebSocketConnection(
 		connect: false,
 		// Every room on this page shares one physical WebSocket.
 		WebSocketPolyfill: createSharedWebSocketAdapter( serverUrl, dependencies.PhysicalWebSocket ),
-		// Tabs of one browser must sync through the server, which keeps them on
-		// the same document generation. See `document-rotation.ts`.
-		disableBc: true,
 	};
 
 	const config: WebSocketConnectionConfig = {
@@ -459,6 +456,10 @@ export function createWebSocketConnection(
 				WebSocketPolyfill: rotation.wrapWebSocketClass(
 					config.options?.WebSocketPolyfill ?? WebSocket
 				),
+				// Tabs of one browser that can rotate must sync through the
+				// server, which keeps them on the same document generation.
+				// See `document-rotation.ts`.
+				disableBc: rotation.supported,
 			};
 			const provider = new WebsocketProvider( config.serverUrl, roomName, ydoc, options );
 			const cleanupRotation = rotation.attach( provider );
