@@ -85,6 +85,7 @@ final class RoomPresence {
 	 * Get IDs of the users actively editing the post right now.
 	 *
 	 * @return array<int>
+	 * @psalm-suppress PossiblyUnusedMethod Called by other plugins, e.g. VIP Workflows.
 	 */
 	public static function get_user_ids( int $post_id ): array {
 		if ( $post_id <= 0 ) {
