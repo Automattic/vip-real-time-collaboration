@@ -33,16 +33,29 @@
  * On a timeout, a failed check, an `abort` from a client, or when the leader
  * leaves, the server sends the updates that each held connection missed and
  * `release`. Nothing reached the document that is not on the server.
+ *
+ * After a rotation, the room keeps the previous document for a while, in a
+ * `GenerationBridge`. Edits of that generation that reach the room late, from
+ * a connection that already got `replace` (for example an undo pressed just
+ * before the replacement arrived) or from a client that was offline, are
+ * applied to it and made again on the current document. A stale client of
+ * that generation first gets the bridge's sync step 1, and gets `replace`
+ * after its sync step 2. A stale client that the room cannot bridge, and that
+ * says it has unsynced edits, is closed with `ROOM_DOCUMENT_REPLACED_CLOSE_CODE`
+ * instead of losing them, as are clients that cannot rotate.
  */
 
 import { docs, getYDoc, setupWSConnection } from '@y/websocket-server/utils';
+import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import * as Y from 'yjs';
 
+import { BridgeError, GenerationBridge } from './generation-bridge';
 import { encodeFrame } from './room-frame';
 import { RoomWebSocket } from './room-websocket';
 import {
 	CAPABILITY_ROTATION,
+	ROOM_DOCUMENT_REPLACED_CLOSE_CODE,
 	RotationProtocolError,
 	decodeClientRotationMessage,
 	encodeServerRotationMessage,
@@ -75,6 +88,12 @@ export interface RotationSettings {
 	checkDebounceMs: number;
 	/** Longest time between the first update past the threshold and the measurement. */
 	checkMaxWaitMs: number;
+	/**
+	 * Time after a rotation during which the room carries edits of the
+	 * previous generation into the current one. An empty rotated room is
+	 * kept at least this long too.
+	 */
+	bridgeMs: number;
 }
 
 function readIntFromEnv( name: string, defaultValue: number ): number {
@@ -88,6 +107,7 @@ export const rotationSettings: RotationSettings = {
 	timeoutMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_TIMEOUT_SECONDS', 10 ) * 1000,
 	checkDebounceMs: 1000,
 	checkMaxWaitMs: 5000,
+	bridgeMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_BRIDGE_SECONDS', 900 ) * 1000,
 };
 
 export type RotationOutcome = 'rotated' | 'aborted' | 'skipped';
@@ -128,6 +148,8 @@ function log( level: 'info' | 'warn', event: string, details: Record< string, un
 type ConnectionState =
 	/** No message yet. */
 	| 'pending'
+	/** Stale, and the room waits for its sync step 2 to carry its edits into the current document. */
+	| 'bridging'
 	/** Stale, and the room has no document to send yet. */
 	| 'waiting'
 	/** Syncs with the room's document. */
@@ -147,6 +169,10 @@ interface PostConnection {
 	held: boolean;
 	/** The room's state vector when `hold` was sent, to send the missed updates on release. */
 	holdStateVector: Uint8Array | null;
+	/** The client said that it made edits while it was not synced. */
+	unsyncedEdits: boolean;
+	/** Updates that a bridging connection sent before its sync step 2. */
+	bridgeBacklog: Uint8Array[];
 }
 
 interface Rotation {
@@ -184,6 +210,15 @@ interface PostRoom {
 	checkTimer: ReturnType< typeof setTimeout > | null;
 	checkDeadline: number;
 	skipLogged: boolean;
+	/** The previous generation, while the room carries its late edits over. */
+	bridge: GenerationBridge | null;
+	bridgeTimer: ReturnType< typeof setTimeout > | null;
+	/**
+	 * The document of an empty rotated room. y-websocket-server drops a
+	 * document when its last connection leaves, and a rotated document exists
+	 * nowhere else until a client saves the post.
+	 */
+	snapshot: { docName: string; update: Uint8Array } | null;
 }
 
 const rooms = new Map< string, PostRoom >();
@@ -194,7 +229,16 @@ function docName( room: PostRoom ): string {
 }
 
 function currentDoc( room: PostRoom ): Y.Doc {
-	return getYDoc( docName( room ) );
+	const name = docName( room );
+	const doc = getYDoc( name );
+	if ( room.snapshot ) {
+		// Only into the document it came from: two generations must never merge.
+		if ( room.snapshot.docName === name ) {
+			Y.applyUpdateV2( doc, room.snapshot.update );
+		}
+		room.snapshot = null;
+	}
+	return doc;
 }
 
 function isEmptyDoc( doc: Y.Doc ): boolean {
@@ -219,6 +263,9 @@ function getRoom( name: string ): PostRoom {
 			checkTimer: null,
 			checkDeadline: 0,
 			skipLogged: false,
+			bridge: null,
+			bridgeTimer: null,
+			snapshot: null,
 		};
 		rooms.set( name, room );
 	}
@@ -276,6 +323,16 @@ function isSyncContent( payload: Uint8Array ): boolean {
 	return payload[ 0 ] === 0 && ( payload[ 1 ] === 1 || payload[ 1 ] === 2 );
 }
 
+const SYNC_STEP_2 = 1;
+
+function encodeSyncStep1( stateVector: Uint8Array ): Uint8Array {
+	const encoder = encoding.createEncoder();
+	encoding.writeVarUint( encoder, 0 );
+	encoding.writeVarUint( encoder, 0 );
+	encoding.writeVarUint8Array( encoder, stateVector );
+	return encoding.toUint8Array( encoder );
+}
+
 function encodeSyncUpdate( update: Uint8Array ): Uint8Array {
 	const encoder = encoding.createEncoder();
 	encoding.writeVarUint( encoder, 0 );
@@ -330,11 +387,32 @@ function detach( connection: PostConnection ): void {
 	socket?.close();
 }
 
-function closeConnection( room: PostRoom, connection: PostConnection, notify: boolean ): void {
+/**
+ * @param code A room close code that tells the client not to subscribe again.
+ *             Without one, the client subscribes again.
+ */
+function closeConnection(
+	room: PostRoom,
+	connection: PostConnection,
+	notify: boolean,
+	code?: number
+): void {
 	if ( connection.state === 'closed' ) {
 		return;
 	}
+	const wasAttached = connection.state === 'attached';
 	connection.state = 'closed';
+	if (
+		wasAttached &&
+		room.generation &&
+		! Array.from( room.connections ).some( other => other.state === 'attached' )
+	) {
+		// The last connection of the document is leaving. See `snapshot`.
+		room.snapshot = {
+			docName: docName( room ),
+			update: Y.encodeStateAsUpdateV2( currentDoc( room ) ),
+		};
+	}
 	detach( connection );
 	room.connections.delete( connection );
 
@@ -348,11 +426,15 @@ function closeConnection( room: PostRoom, connection: PostConnection, notify: bo
 	}
 
 	if ( room.connections.size === 0 && ! room.deleteTimer ) {
-		room.deleteTimer = setTimeout( () => deleteRoom( room ), EMPTY_ROOM_RETAIN_MS );
+		// A rotated document exists nowhere else, so keep it longer.
+		const retainMs = room.generation
+			? Math.max( EMPTY_ROOM_RETAIN_MS, rotationSettings.bridgeMs )
+			: EMPTY_ROOM_RETAIN_MS;
+		room.deleteTimer = setTimeout( () => deleteRoom( room ), retainMs );
 		room.deleteTimer.unref?.();
 	}
 	if ( notify ) {
-		connection.handlers.onClose();
+		connection.handlers.onClose( code );
 	}
 }
 
@@ -368,6 +450,8 @@ function deleteRoom( room: PostRoom ): void {
 	if ( room.checkTimer ) {
 		clearTimeout( room.checkTimer );
 	}
+	dropBridge( room );
+	room.snapshot = null;
 	// y-websocket-server deletes a document when its last connection leaves.
 	// A document made for a rotation that no connection joined is deleted here.
 	const doc = docs.get( docName( room ) );
@@ -384,6 +468,25 @@ function reject( room: PostRoom, connection: PostConnection, reason: string ): v
 	closeConnection( room, connection, true );
 }
 
+/**
+ * Close a connection that cannot follow the room to its current document.
+ * Subscribing again would not help, so the client asks the user to reload,
+ * and keeps the editor's content until then.
+ */
+function closeForReload( room: PostRoom, connection: PostConnection, reason: string ): void {
+	log( 'warn', 'post_room_connection_closed_for_reload', { room: room.name, reason } );
+	closeConnection( room, connection, true, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+}
+
+function dropBridge( room: PostRoom ): void {
+	if ( room.bridgeTimer ) {
+		clearTimeout( room.bridgeTimer );
+		room.bridgeTimer = null;
+	}
+	room.bridge?.destroy();
+	room.bridge = null;
+}
+
 /** Place a connection after its generation is known or changed. */
 function admit( room: PostRoom, connection: PostConnection ): void {
 	const roomGeneration = room.generation;
@@ -393,7 +496,9 @@ function admit( room: PostRoom, connection: PostConnection ): void {
 		// Without a known generation, content from an older document could
 		// merge into a rebuilt one.
 		if ( roomGeneration !== undefined && roomGeneration > 0 ) {
-			reject( room, connection, 'unknown_generation_in_rotated_room' );
+			// An older client would subscribe again and again after a
+			// retryable close.
+			closeForReload( room, connection, 'unknown_generation_in_rotated_room' );
 			return;
 		}
 		attach( room, connection );
@@ -416,7 +521,7 @@ function admit( room: PostRoom, connection: PostConnection ): void {
 function replaceStaleClient( room: PostRoom, connection: PostConnection ): void {
 	detach( connection );
 	if ( ! connection.capable ) {
-		reject( room, connection, 'stale_client_cannot_rotate' );
+		closeForReload( room, connection, 'stale_client_cannot_rotate' );
 		return;
 	}
 	const doc = currentDoc( room );
@@ -425,14 +530,85 @@ function replaceStaleClient( room: PostRoom, connection: PostConnection ): void 
 		connection.state = 'waiting';
 		return;
 	}
+	if ( room.bridge && room.bridge.generation === connection.generation ) {
+		// Ask for the client's edits first. See `receiveBridged`.
+		connection.state = 'bridging';
+		connection.bridgeBacklog = [];
+		sendPayload( room, connection, encodeSyncStep1( room.bridge.stateVector() ) );
+		return;
+	}
+	if ( connection.unsyncedEdits ) {
+		closeForReload( room, connection, 'stale_client_with_unsynced_edits' );
+		return;
+	}
+	sendReplacement( room, connection );
+}
+
+/** Send the room's document to a stale client. */
+function sendReplacement( room: PostRoom, connection: PostConnection ): void {
 	connection.state = 'retired';
 	sendRotation( room, connection, {
 		kind: 'replace',
 		rotationId: 0,
-		generation: room.generation,
-		update: Y.encodeStateAsUpdateV2( doc ),
+		generation: room.generation as number,
+		update: Y.encodeStateAsUpdateV2( currentDoc( room ) ),
 	} );
 	log( 'info', 'stale_client_replaced', { room: room.name, generation: room.generation } );
+}
+
+/**
+ * Carry a sync message of a connection of the previous generation into the
+ * current document. Returns false when the room cannot.
+ */
+function bridgeSyncMessage(
+	room: PostRoom,
+	connection: PostConnection,
+	payload: Uint8Array
+): boolean {
+	const bridge = room.bridge;
+	if ( ! bridge || bridge.generation !== connection.generation ) {
+		return false;
+	}
+	const decoder = decoding.createDecoder( payload );
+	decoding.readVarUint( decoder );
+	decoding.readVarUint( decoder );
+	const update = decoding.readVarUint8Array( decoder );
+	try {
+		bridge.apply( update );
+	} catch ( error ) {
+		if ( ! ( error instanceof BridgeError ) ) {
+			throw error;
+		}
+		log( 'warn', 'doc_rotation_bridge_failed', { room: room.name, reason: error.message } );
+		return false;
+	}
+	noteGrowth( room, update.byteLength );
+	return true;
+}
+
+/** A sync message of a connection that is bridging or retired. */
+function receiveBridged( room: PostRoom, connection: PostConnection, payload: Uint8Array ): void {
+	if ( connection.state === 'retired' ) {
+		// Edits that left the client before it got `replace`, such as an undo.
+		if ( ! bridgeSyncMessage( room, connection, payload ) ) {
+			log( 'warn', 'doc_rotation_late_update_dropped', { room: room.name } );
+		}
+		return;
+	}
+	if ( payload[ 1 ] !== SYNC_STEP_2 ) {
+		// An update that depends on the step 2 that is on its way.
+		connection.bridgeBacklog.push( payload );
+		return;
+	}
+	const messages = [ payload, ...connection.bridgeBacklog ];
+	connection.bridgeBacklog = [];
+	for ( const message of messages ) {
+		if ( ! bridgeSyncMessage( room, connection, message ) ) {
+			closeForReload( room, connection, 'stale_client_not_bridged' );
+			return;
+		}
+	}
+	sendReplacement( room, connection );
 }
 
 function moveToNewerGeneration(
@@ -696,6 +872,8 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	clearTimeout( rotation.timer );
 	room.rotation = null;
 
+	const previousDoc = currentDoc( room );
+	const previousGeneration = room.generation ?? 0;
 	for ( const connection of attachedConnections( room ) ) {
 		connection.holdSent = false;
 		connection.held = false;
@@ -708,12 +886,15 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 		} );
 		detach( connection );
 		connection.state = 'retired';
+		// It synced with the previous document, whatever it said before.
+		connection.generation = previousGeneration;
 	}
 
 	room.epoch += 1;
 	room.generation = generation;
 	const doc = currentDoc( room );
 	Y.applyUpdateV2( doc, update );
+	startBridge( room, previousDoc, doc, previousGeneration );
 	const name = docName( room );
 	setTimeout( () => {
 		const orphan = docs.get( name );
@@ -734,6 +915,25 @@ function commitRotation( room: PostRoom, update: Uint8Array, generation: number 
 	room.sizeEstimate = bytesAfter;
 	room.nextCheckBytes = 0;
 	room.skipLogged = false;
+}
+
+function startBridge( room: PostRoom, previousDoc: Y.Doc, doc: Y.Doc, generation: number ): void {
+	dropBridge( room );
+	if ( rotationSettings.bridgeMs === 0 ) {
+		return;
+	}
+	try {
+		room.bridge = new GenerationBridge( previousDoc, doc, generation );
+	} catch ( error ) {
+		if ( ! ( error instanceof BridgeError ) ) {
+			throw error;
+		}
+		// Stale clients then keep their unsynced edits by reloading.
+		log( 'warn', 'doc_rotation_bridge_unavailable', { room: room.name, reason: error.message } );
+		return;
+	}
+	room.bridgeTimer = setTimeout( () => dropBridge( room ), rotationSettings.bridgeMs );
+	room.bridgeTimer.unref?.();
 }
 
 function abortRotation( room: PostRoom, reason: string ): void {
@@ -896,9 +1096,10 @@ function handleRotationMessage(
 	const message = decodeClientRotationMessage( payload );
 	switch ( message.kind ) {
 		case 'hello': {
-			if ( connection.state === 'retired' ) {
+			if ( connection.state === 'retired' || connection.state === 'bridging' ) {
 				return;
 			}
+			connection.unsyncedEdits = message.unsyncedEdits;
 			const capable = message.capabilities === CAPABILITY_ROTATION;
 			const changed =
 				connection.state === 'pending' ||
@@ -950,6 +1151,13 @@ function receive( room: PostRoom, connection: PostConnection, payload: Uint8Arra
 		connection.capable = false;
 		admit( room, connection );
 	}
+	if (
+		( connection.state === 'bridging' || connection.state === 'retired' ) &&
+		isSyncContent( payload )
+	) {
+		receiveBridged( room, connection, payload );
+		return;
+	}
 	if ( connection.state !== 'attached' || ! connection.socket ) {
 		return;
 	}
@@ -980,6 +1188,8 @@ export function createPostRoomConnection(
 		holdSent: false,
 		held: false,
 		holdStateVector: null,
+		unsyncedEdits: false,
+		bridgeBacklog: [],
 	};
 	room.connections.add( connection );
 

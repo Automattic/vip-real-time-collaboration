@@ -6,7 +6,14 @@
  * rebuild and replace an entity's document. This module answers the server's
  * rotation messages with those hooks, and tells the server, before any other
  * message of a connection, whether this client can rotate and which
- * generation its document has.
+ * generation its document has, and whether it made edits that the server
+ * may not have.
+ *
+ * When Gutenberg cannot load a replacement, the tab keeps its document and
+ * edits, and connects again as a stale client: the server takes its edits and
+ * sends the current document again. After `MAX_REPLACE_ATTEMPTS` failures the
+ * room stops, and the editor asks the user to reload, with the content still
+ * in the editor.
  */
 
 import * as decoding from 'lib0/decoding';
@@ -44,6 +51,12 @@ const SYNC_STEP_1 = 0;
  */
 const CLIENT_HOLD_TIMEOUT_MS = 30_000;
 
+/** Failed replacements in a row before the room stops and the user is asked to reload. */
+export const MAX_REPLACE_ATTEMPTS = 3;
+
+/** Origins of document changes that are not edits of this tab. */
+const NON_EDIT_ORIGINS = new Set< unknown >( [ null, undefined, 'syncManager' ] );
+
 const logger = new Logger( 'document-rotation' );
 
 type MessageHandler = (
@@ -65,6 +78,14 @@ export function readGeneration( ydoc: Y.Doc ): number | null {
 		: 0;
 }
 
+/** What the provider does for rotation. */
+export interface RotationConnection {
+	/** Close the room connection, so that the provider connects again after its backoff. */
+	reconnect: () => void;
+	/** Stop the room connection for good, and ask the user to reload. */
+	stop: () => void;
+}
+
 export interface RoomRotation {
 	/** Whether the provider can tell Gutenberg it supports rotation. */
 	supported: boolean;
@@ -77,25 +98,35 @@ export interface RoomRotation {
 export function createRoomRotation(
 	ydoc: Y.Doc,
 	documentRotation: DocumentRotation | undefined,
-	flushLocalUpdates: ( () => void ) | undefined
+	flushLocalUpdates: ( () => void ) | undefined,
+	connection?: RotationConnection
 ): RoomRotation {
-	// Set when a replacement failed. The client then tells the server that it
-	// cannot rotate, so that the server does not send it again.
-	let rotationFailed = false;
+	let replaceFailures = 0;
+	// Edits of this tab that the server may not have: made while the
+	// provider was not synced, or after the server stopped reading this
+	// connection with `replace`.
+	let unsyncedEdits = false;
+	let replaced = false;
 	// What each connection last told the server.
 	const declared = new WeakMap< object, string >();
 	let active: { id: number; timer: ReturnType< typeof setTimeout > } | null = null;
 	let currentProvider: WebsocketProvider | null = null;
 
 	function helloFor( socket: object ): Uint8Array | null {
-		const capabilities = documentRotation && ! rotationFailed ? CAPABILITY_ROTATION : 0;
+		const capabilities = documentRotation ? CAPABILITY_ROTATION : 0;
 		const generation = readGeneration( ydoc );
-		const key = `${ capabilities }:${ generation }`;
+		const unsynced = Boolean( documentRotation ) && unsyncedEdits;
+		const key = `${ capabilities }:${ generation }:${ unsynced }`;
 		if ( declared.get( socket ) === key ) {
 			return null;
 		}
 		declared.set( socket, key );
-		return encodeClientRotationMessage( { kind: 'hello', capabilities, generation } );
+		return encodeClientRotationMessage( {
+			kind: 'hello',
+			capabilities,
+			unsyncedEdits: unsynced,
+			generation,
+		} );
 	}
 
 	function wrapWebSocketClass( Base: typeof WebSocket ): typeof WebSocket {
@@ -212,22 +243,39 @@ export function createRoomRotation(
 					logger.warn( 'Replacing after the hold ended', { rotationId: message.rotationId } );
 				}
 				stopHolding();
+				replaced = true;
 				logger.info( 'Replacing the document', { generation: message.generation } );
-				documentRotation.replace( message.update ).catch( ( error: unknown ) => {
-					// Gutenberg keeps the current document when it cannot load
-					// the new one, still holding. The server no longer reads
-					// this connection, so apply the held edits and connect
-					// again, as a client that cannot rotate.
-					logger.error( 'Could not replace the document; keeping it', { error } );
-					try {
-						documentRotation.release();
-					} catch ( releaseError: unknown ) {
-						logger.error( 'Could not release held edits', { error: releaseError } );
+				documentRotation.replace( message.update ).then(
+					() => {
+						replaceFailures = 0;
+					},
+					( error: unknown ) => {
+						// Gutenberg keeps the current document when it cannot
+						// load the new one, still holding. Apply the held edits,
+						// so that the user can keep editing.
+						logger.error( 'Could not replace the document; keeping it', { error } );
+						try {
+							documentRotation.release();
+						} catch ( releaseError: unknown ) {
+							logger.error( 'Could not release held edits', { error: releaseError } );
+						}
+						// The server stopped reading this connection, so it may
+						// not have these edits.
+						unsyncedEdits = true;
+						replaceFailures += 1;
+						if ( replaceFailures >= MAX_REPLACE_ATTEMPTS ) {
+							logger.error( 'Could not replace the document; stopping', {
+								attempts: replaceFailures,
+							} );
+							connection?.stop();
+							return;
+						}
+						// As a stale client, this tab gets the current
+						// document again, after the server took its edits.
+						replaced = false;
+						connection?.reconnect();
 					}
-					rotationFailed = true;
-					currentProvider?.disconnect();
-					currentProvider?.connect();
-				} );
+				);
 				return;
 			}
 
@@ -269,7 +317,26 @@ export function createRoomRotation(
 		const onConnectionClose = (): void => releaseLocally();
 		provider.on( 'connection-close', onConnectionClose );
 
+		const onUpdate = ( _update: Uint8Array, origin: unknown ): void => {
+			if (
+				origin !== provider &&
+				! NON_EDIT_ORIGINS.has( origin ) &&
+				( replaced || ! provider.synced )
+			) {
+				unsyncedEdits = true;
+			}
+		};
+		const onSync = ( synced: boolean ): void => {
+			if ( synced && ! replaced ) {
+				unsyncedEdits = false;
+			}
+		};
+		ydoc.on( 'update', onUpdate );
+		provider.on( 'sync', onSync );
+
 		return () => {
+			ydoc.off( 'update', onUpdate );
+			provider.off( 'sync', onSync );
 			provider.off( 'connection-close', onConnectionClose );
 			stopHolding();
 			currentProvider = null;

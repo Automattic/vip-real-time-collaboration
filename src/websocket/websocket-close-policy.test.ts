@@ -58,6 +58,12 @@ describe( 'websocket close policy', () => {
 				[ 4002, 4004, 4999 ],
 				{ shouldRetry: false, errorCode: 'unknown-error', includeRetryMetadata: false },
 			],
+			[
+				'room',
+				// The room's document changed in a way this tab cannot follow.
+				[ 4007 ],
+				{ shouldRetry: false, errorCode: 'protocol-mismatch', includeRetryMetadata: false },
+			],
 		] as const;
 
 		for ( const [ scope, codes, expected ] of cases ) {

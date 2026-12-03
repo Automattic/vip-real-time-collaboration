@@ -6,9 +6,11 @@
  *     [varuint ROTATION_MESSAGE_TYPE][varuint kind][...fields]
  *
  * Client to server:
- * - hello:   [varuint capabilities][varuint generation + 1, or 0 for an empty document]
+ * - hello:   [varuint flags][varuint generation + 1, or 0 for an empty document]
  *            Sent before the first other message of a connection, and again
- *            whenever the client's document generation changes.
+ *            whenever the client's document generation or flags change.
+ *            Flags: `CAPABILITY_ROTATION`, and `HELLO_UNSYNCED_EDITS` (only
+ *            with `CAPABILITY_ROTATION`).
  * - held:    [varuint rotationId] The client holds its local edits.
  * - rebuilt: [varuint rotationId][varUint8Array update] The leader's rebuilt document (Yjs V2 update).
  * - abort:   [varuint rotationId] The client cannot take part.
@@ -32,12 +34,33 @@ export const ROTATION_MESSAGE_TYPE = 20;
 /** The client can hold, rebuild and replace its document. */
 export const CAPABILITY_ROTATION = 1;
 
+/**
+ * The client made edits while it was not synced with the server, which the
+ * server may not have. A server that cannot merge them into its current
+ * document must not replace the client's document.
+ */
+export const HELLO_UNSYNCED_EDITS = 2;
+
+/**
+ * Room close code for a client that cannot follow the room to its current
+ * document, for example a client without rotation in a rotated room, or a
+ * client whose offline edits the room cannot merge. Clients do not subscribe
+ * again after it: clients that know it ask the user to reload, and older
+ * clients show their connection error. Both keep the editor's content.
+ */
+export const ROOM_DOCUMENT_REPLACED_CLOSE_CODE = 4007;
+
 /** Largest rebuilt document that a client or server accepts. */
 export const MAX_ROTATION_UPDATE_BYTES = 32 * 1024 * 1024;
 const MAX_VARUINT = 0xffffffff;
 
 export type ClientRotationMessage =
-	| { kind: 'hello'; capabilities: number; generation: number | null }
+	| {
+			kind: 'hello';
+			capabilities: number;
+			unsyncedEdits: boolean;
+			generation: number | null;
+	  }
 	| { kind: 'held'; rotationId: number }
 	| { kind: 'rebuilt'; rotationId: number; update: Uint8Array }
 	| { kind: 'abort'; rotationId: number };
@@ -119,15 +142,20 @@ export function decodeClientRotationMessage( payload: Uint8Array ): ClientRotati
 	let message: ClientRotationMessage;
 	switch ( kind ) {
 		case CLIENT_KINDS.hello: {
-			const capabilities = readCheckedVarUint( decoder );
-			// One capability exists. Any other value is unknown.
-			if ( capabilities !== 0 && capabilities !== CAPABILITY_ROTATION ) {
+			const flags = readCheckedVarUint( decoder );
+			// Unsynced edits matter only to a client that can rotate. Any other value is unknown.
+			if (
+				flags !== 0 &&
+				flags !== CAPABILITY_ROTATION &&
+				flags !== CAPABILITY_ROTATION + HELLO_UNSYNCED_EDITS
+			) {
 				throw new RotationProtocolError( 'Unknown capability' );
 			}
 			const generationPlusOne = readCheckedVarUint( decoder );
 			message = {
 				kind: 'hello',
-				capabilities,
+				capabilities: flags === 0 ? 0 : CAPABILITY_ROTATION,
+				unsyncedEdits: flags === CAPABILITY_ROTATION + HELLO_UNSYNCED_EDITS,
 				generation: generationPlusOne === 0 ? null : generationPlusOne - 1,
 			};
 			break;
@@ -201,7 +229,10 @@ export function encodeClientRotationMessage( message: ClientRotationMessage ): U
 	const encoder = writeHeader( CLIENT_KINDS[ message.kind ] );
 	switch ( message.kind ) {
 		case 'hello':
-			encoding.writeVarUint( encoder, message.capabilities );
+			encoding.writeVarUint(
+				encoder,
+				message.capabilities + ( message.unsyncedEdits ? HELLO_UNSYNCED_EDITS : 0 )
+			);
 			encoding.writeVarUint( encoder, message.generation === null ? 0 : message.generation + 1 );
 			break;
 		case 'rebuilt':

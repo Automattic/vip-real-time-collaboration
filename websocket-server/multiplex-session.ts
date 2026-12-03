@@ -348,7 +348,7 @@ export class MultiplexSession {
 			},
 			pause: this.pausePhysical,
 			resume: this.resumePhysical,
-			onClose: () => {
+			onClose: code => {
 				const closeReason = this.expectedRoomCloses.get( roomConnection ) ?? 'server_room_close';
 				this.expectedRoomCloses.delete( roomConnection );
 				if ( this.rooms.get( room ) === roomConnection ) {
@@ -360,7 +360,7 @@ export class MultiplexSession {
 						closeReason === 'server_room_close' &&
 						this.physical.readyState === WebSocket.OPEN
 					) {
-						this.sendRoomClosed( room, ROOM_INTERRUPTED_CLOSE_CODE );
+						this.sendRoomClosed( room, code ?? ROOM_INTERRUPTED_CLOSE_CODE );
 					}
 				}
 			},

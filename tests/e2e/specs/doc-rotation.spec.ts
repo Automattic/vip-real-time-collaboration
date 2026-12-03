@@ -35,8 +35,12 @@ import * as Yjs from 'yjs';
  * Internal dependencies
  */
 import { createSharedWebSocketAdapter } from '../../../src/shared-websocket';
-import { decodeMessage } from '../../../websocket-server/protocol';
-import { ROTATION_MESSAGE_TYPE } from '../../../websocket-server/rotation-protocol';
+import { decodeMessage, encodeMessage } from '../../../websocket-server/protocol';
+import {
+	ROTATION_MESSAGE_TYPE,
+	decodeServerRotationMessage,
+	encodeServerRotationMessage,
+} from '../../../websocket-server/rotation-protocol';
 
 const METRICS_URL = process.env.METRICS_URL ?? 'http://localhost:9095/metrics';
 const WP_ENV_DIR = process.env.WP_ENV_DIR ?? process.cwd();
@@ -66,6 +70,11 @@ interface SocketTap {
 	dropOutgoing: Set< string >;
 	/** Refuse new connections and close the current one. */
 	blocked: boolean;
+	/** Hold back server messages from the first one of this kind on, until `flush`. */
+	delayIncomingFrom: string | null;
+	flush: () => void;
+	/** Send this server message instead, for rotation messages of the given kind. */
+	rewriteIncoming?: { kind: string; rewrite: ( payload: Uint8Array ) => Uint8Array };
 	onEvent?: ( direction: Direction, kind: string ) => void;
 }
 
@@ -93,11 +102,40 @@ function rotationKind( data: string | Buffer, direction: Direction ): string | n
 	}
 }
 
+/** Change the room payload of a multiplex `data` message. */
+function rewriteRoomPayload( data: Buffer, rewrite: ( payload: Uint8Array ) => Uint8Array ): Buffer {
+	const message = decodeMessage( new Uint8Array( data ) );
+	if ( message.type !== 'data' ) {
+		return data;
+	}
+	return Buffer.from( encodeMessage( { ...message, payload: rewrite( message.payload ) } ) );
+}
+
+/** A `replace` with a document that Gutenberg refuses: it is not newer. */
+function unusableReplacement( payload: Uint8Array ): Uint8Array {
+	const message = decodeServerRotationMessage( payload );
+	if ( message.kind !== 'replace' ) {
+		return payload;
+	}
+	return encodeServerRotationMessage( {
+		...message,
+		update: Yjs.encodeStateAsUpdateV2( new Yjs.Doc() ),
+	} );
+}
+
 async function tapWebSockets( page: Page ): Promise< SocketTap > {
+	const delayed: Array< () => void > = [];
+	let delaying = false;
 	const tap: SocketTap = {
 		events: [],
 		dropOutgoing: new Set(),
 		blocked: false,
+		delayIncomingFrom: null,
+		flush: () => {
+			tap.delayIncomingFrom = null;
+			delaying = false;
+			delayed.splice( 0 ).forEach( send => send() );
+		},
 	};
 	await page.routeWebSocket( /\/vip-rtc/, ws => {
 		if ( tap.blocked ) {
@@ -118,11 +156,22 @@ async function tapWebSockets( page: Page ): Promise< SocketTap > {
 		} );
 		server.onMessage( message => {
 			const kind = rotationKind( message, 'in' );
+			let data = message;
 			if ( kind ) {
 				tap.events.push( { direction: 'in', kind } );
 				tap.onEvent?.( 'in', kind );
+				if ( tap.rewriteIncoming?.kind === kind ) {
+					data = rewriteRoomPayload( message as Buffer, tap.rewriteIncoming.rewrite );
+				}
+				if ( tap.delayIncomingFrom === kind ) {
+					delaying = true;
+				}
 			}
-			ws.send( message );
+			if ( delaying ) {
+				delayed.push( () => ws.send( data ) );
+				return;
+			}
+			ws.send( data );
 		} );
 		ws.onClose( ( code, reason ) => {
 			void server.close( { code, reason } ).catch( () => {} );
@@ -665,7 +714,7 @@ test.describe( 'Document rotation', () => {
 		expect( count( a.tap, 'in', 'replace' ) ).toBe( 0 );
 	} );
 
-	test( 'moves a tab that returns with an old generation to the new one', async ( {
+	test( 'keeps the edits of a tab that was offline during the rotation', async ( {
 		browser,
 		page,
 	} ) => {
@@ -681,16 +730,21 @@ test.describe( 'Document rotation', () => {
 		await clickParagraph( b, 'Beta paragraph.' );
 		await b.page.keyboard.type( ' after rotation', { delay: 20 } );
 
-		// C edits offline, then comes back with the old generation. The
-		// editor shows a connection notice that covers the canvas, so the
-		// edit goes through the block editor store.
+		// C edits the same paragraph offline, and another one. The editor
+		// shows a connection notice that covers the canvas, so the edits go
+		// through the block editor store.
 		await c.page.evaluate( () => {
 			const { select, dispatch } = ( window as any ).wp.data;
-			const block = select( 'core/block-editor' ).getBlocks()[ 2 ];
-			dispatch( 'core/block-editor' ).updateBlockAttributes( block.clientId, {
-				content: 'Gamma paragraph. offline edit',
+			const blocks = select( 'core/block-editor' ).getBlocks();
+			dispatch( 'core/block-editor' ).updateBlockAttributes( blocks[ 1 ].clientId, {
+				content: 'Beta paragraph. offline edit',
+			} );
+			dispatch( 'core/block-editor' ).updateBlockAttributes( blocks[ 2 ].clientId, {
+				content: 'Gamma offline paragraph.',
 			} );
 		} );
+		// C comes back with the old generation. The server carries its edits
+		// into the new document before it replaces C's.
 		c.tap.blocked = false;
 		await waitForEvent( c, 'in', 'replace', 60_000 );
 
@@ -698,11 +752,156 @@ test.describe( 'Document rotation', () => {
 		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
 		expect( occurrences( content, 'Beta paragraph.' ) ).toBe( 1 );
 		expect( occurrences( content, 'after rotation' ) ).toBe( 1 );
-		// Known limitation: edits made offline across a rotation are not kept.
-		test.info().annotations.push( {
-			type: 'offline-edit',
-			description: content.includes( 'offline edit' ) ? 'kept' : 'lost',
-		} );
+		expect( occurrences( content, 'offline edit' ) ).toBe( 1 );
+		expect( occurrences( content, 'Gamma offline paragraph.' ) ).toBe( 1 );
 		await expectPresence( c, 3 );
+		await expectNoDisconnectNotice( c );
+	} );
+
+	test( 'keeps an undo pressed while the new document is on its way', async ( {
+		browser,
+		page,
+	} ) => {
+		const a = await openEditor( 'admin', page.context(), postId );
+		const b = await openEditor( 'editor-b', await login( browser, 'editor-b', password ), postId );
+		tabs.push( b );
+		await clickParagraph( b, 'Beta paragraph.' );
+		await b.page.keyboard.type( ' B before.' );
+		await expectSameContent( [ a, b ] );
+
+		// The server commits and sends B the new document, which B gets
+		// only after it undoes its edit.
+		b.tap.delayIncomingFrom = 'replace';
+		await churn( a, 0, 400 );
+		await waitForEvent( b, 'in', 'replace' );
+		await clickParagraph( b, 'B before.' );
+		await b.page.keyboard.press( 'ControlOrMeta+z' );
+		await expect.poll( async () => occurrences( await contentOf( b ), 'B before.' ) ).toBe( 0 );
+		b.tap.flush();
+
+		await expect.poll( async () => occurrences( await contentOf( a ), 'B before.' ) ).toBe( 0 );
+		let content = await expectSameContent( [ a, b ] );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		expect( occurrences( content, 'Beta paragraph.' ) ).toBe( 1 );
+		await expectNoDisconnectNotice( b );
+
+		// B keeps editing on the new document.
+		await clickParagraph( b, 'Beta paragraph.' );
+		await b.page.keyboard.type( ' B after.' );
+		content = await expectSameContent( [ a, b ] );
+		expect( occurrences( content, 'B after.' ) ).toBe( 1 );
+	} );
+
+	test( 'recovers a tab that cannot load the new document once', async ( { browser, page } ) => {
+		const a = await openEditor( 'admin', page.context(), postId );
+		const b = await openEditor( 'editor-b', await login( browser, 'editor-b', password ), postId );
+		tabs.push( b );
+		// B gets a document that it refuses, the first time only.
+		b.tap.rewriteIncoming = {
+			kind: 'replace',
+			rewrite: payload => {
+				b.tap.rewriteIncoming = undefined;
+				return unusableReplacement( payload );
+			},
+		};
+
+		await churn( a, 0, 400 );
+		await waitForEvent( b, 'in', 'replace' );
+		// B keeps its document, and keeps editing.
+		await clickParagraph( b, 'Beta paragraph.' );
+		await b.page.keyboard.type( ' typed after the failure', { delay: 20 } );
+
+		// B connects again, the server takes its edits and sends the document again.
+		await expect.poll( () => count( b.tap, 'in', 'replace' ), { timeout: 30_000 } ).toBe( 2 );
+		const content = await expectSameContent( [ a, b ] );
+		expect( occurrences( content, 'typed after the failure' ) ).toBe( 1 );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		await expectNoDisconnectNotice( b );
+	} );
+
+	test( 'asks to reload, keeping the content, when a tab keeps failing to load the new document', async ( {
+		browser,
+		page,
+	} ) => {
+		const a = await openEditor( 'admin', page.context(), postId );
+		const b = await openEditor( 'editor-b', await login( browser, 'editor-b', password ), postId );
+		tabs.push( b );
+		b.tap.rewriteIncoming = { kind: 'replace', rewrite: unusableReplacement };
+
+		await churn( a, 0, 400 );
+		await waitForEvent( b, 'in', 'replace' );
+		await clickParagraph( b, 'Beta paragraph.' );
+		await b.page.keyboard.type( ' kept for the reload', { delay: 20 } );
+
+		await expect( b.page.getByText( /refresh the page/i ) ).toBeVisible( { timeout: 60_000 } );
+		expect( count( b.tap, 'in', 'replace' ) ).toBe( 3 );
+		expect( occurrences( await contentOf( b ), 'kept for the reload' ) ).toBe( 1 );
+		// The tab stopped: no more connections.
+		const hellos = count( b.tap, 'out', 'hello' );
+		await b.page.waitForTimeout( 5000 );
+		expect( count( b.tap, 'out', 'hello' ) ).toBe( hellos );
+		// The edits the server took reached the other tab.
+		await expect
+			.poll( async () => occurrences( await contentOf( a ), 'kept for the reload' ) )
+			.toBe( 1 );
+	} );
+
+	test( 'asks a tab without rotation to reload in a rotated room, without retrying', async ( {
+		browser,
+		page,
+	} ) => {
+		const a = await openEditor( 'admin', page.context(), postId );
+		await churn( a, 0, 400 );
+		await waitForEvent( a, 'in', 'replace' );
+
+		// A tab that says nothing about rotation, as an older plugin.
+		const context = await login( browser, 'editor-b', password );
+		const legacyPage = await context.newPage();
+		const tap = await tapWebSockets( legacyPage );
+		tap.dropOutgoing.add( 'hello' );
+		tabs.push( { name: 'legacy', context, page: legacyPage, editor: new Editor( { page: legacyPage } ), tap } );
+		await legacyPage.goto( `/wp-admin/post.php?post=${ postId }&action=edit` );
+
+		await expect( legacyPage.getByText( /refresh the page/i ) ).toBeVisible( { timeout: 30_000 } );
+		const hellos = count( tap, 'out', 'hello' );
+		await legacyPage.waitForTimeout( 5000 );
+		expect( count( tap, 'out', 'hello' ) ).toBe( hellos );
+		await expectNoDisconnectNotice( a );
+	} );
+
+	test( 'keeps unsaved edits of a rotated post when every tab closes', async ( { browser, page } ) => {
+		const a = await openEditor(
+			'admin',
+			await browser.newContext( { storageState: await page.context().storageState() } ),
+			postId
+		);
+		tabs.push( a );
+		await churn( a, 0, 400 );
+		await waitForEvent( a, 'in', 'replace' );
+		await clickParagraph( a, 'Beta paragraph.' );
+		await a.page.keyboard.type( ' unsaved after rotation', { delay: 20 } );
+		await expect
+			.poll( async () => occurrences( await contentOf( a ), 'unsaved after rotation' ) )
+			.toBe( 1 );
+		// Let the edit reach the server, then close without saving.
+		await a.page.waitForTimeout( 1000 );
+		await a.page.close();
+		// The rotation persisted nothing, so a peer cannot load a document
+		// that disagrees with the saved post (F2).
+		expect( readPersistedDoc( postId )?.generation ?? 0 ).toBe( 0 );
+
+		const reopened = await openEditor( 'reopened', a.context, postId );
+		await expect
+			.poll( async () => occurrences( await contentOf( reopened ), 'unsaved after rotation' ), {
+				timeout: 15_000,
+			} )
+			.toBe( 1 );
+		const content = await contentOf( reopened );
+		expect( occurrences( content, 'Churned paragraph.' ) ).toBe( 1 );
+		expect( occurrences( content, 'Beta paragraph.' ) ).toBe( 1 );
+		// It stays: no write of the saved post over it.
+		await reopened.page.waitForTimeout( 2000 );
+		expect( await contentOf( reopened ) ).toBe( content );
+		await expectNoDisconnectNotice( reopened );
 	} );
 } );

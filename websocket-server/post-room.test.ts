@@ -21,6 +21,7 @@ import { decodeMessage } from './protocol';
 import { localRoomBackend, type RoomConnection } from './room-backend';
 import {
 	CAPABILITY_ROTATION,
+	ROOM_DOCUMENT_REPLACED_CLOSE_CODE,
 	decodeServerRotationMessage,
 	encodeClientRotationMessage,
 	isRotationPayload,
@@ -75,6 +76,8 @@ interface ClientOptions {
 	ignoreRebuild?: boolean;
 	/** Answer `rebuild` with this update instead. */
 	rebuiltOverride?: ( doc: Y.Doc ) => Uint8Array;
+	/** Say in `hello` that the client made edits while it was not synced. */
+	unsyncedEdits?: boolean;
 }
 
 /** An editor tab that talks to the room as the plugin's client does. */
@@ -83,6 +86,9 @@ class Client {
 	public connection: RoomConnection | null = null;
 	public readonly received: ServerRotationMessage[] = [];
 	public closedByServer = false;
+	public closeCode: number | undefined;
+	/** Leave `replace` messages in the inbox, as if they were still on their way. */
+	public delayReplace = false;
 	public holding = false;
 	private held: Array< () => void > = [];
 	private readonly inbox: Uint8Array[] = [];
@@ -112,8 +118,9 @@ class Client {
 				}
 				callback?.();
 			},
-			onClose: () => {
+			onClose: code => {
 				this.closedByServer = true;
+				this.closeCode = code;
 				this.connection = null;
 			},
 			pause: () => undefined,
@@ -134,6 +141,7 @@ class Client {
 			encodeClientRotationMessage( {
 				kind: 'hello',
 				capabilities: this.options.capable === false ? 0 : CAPABILITY_ROTATION,
+				unsyncedEdits: this.options.unsyncedEdits ?? false,
 				generation: generationOf( this.doc ),
 			} )
 		);
@@ -194,13 +202,20 @@ class Client {
 	/** Handle the messages that the server sent. Returns whether there were any. */
 	public process(): boolean {
 		let any = false;
+		const later: Uint8Array[] = [];
 		while ( this.inbox.length > 0 ) {
-			any = true;
 			const payload = this.inbox.shift() as Uint8Array;
 			if ( isRotationPayload( payload ) ) {
-				this.handleRotation( decodeServerRotationMessage( payload ) );
+				const message = decodeServerRotationMessage( payload );
+				if ( this.delayReplace && message.kind === 'replace' ) {
+					later.push( payload );
+					continue;
+				}
+				any = true;
+				this.handleRotation( message );
 				continue;
 			}
+			any = true;
 			const decoder = decoding.createDecoder( payload );
 			if ( decoding.readVarUint( decoder ) !== 0 ) {
 				continue;
@@ -212,6 +227,7 @@ class Client {
 				this.send( encoding.toUint8Array( encoder ) );
 			}
 		}
+		this.inbox.push( ...later );
 		return any;
 	}
 
@@ -522,6 +538,8 @@ describe( 'post room document rotation', () => {
 			Uint8Array.of( 20, 9 ),
 			// Unknown capability.
 			Uint8Array.of( 20, 0, 6, 1 ),
+			// Unsynced edits without rotation.
+			Uint8Array.of( 20, 0, 2, 1 ),
 			// Trailing bytes.
 			Uint8Array.of( 20, 1, 5, 0 ),
 			// Rotation ID 0.
@@ -594,7 +612,108 @@ describe( 'post room document rotation', () => {
 		const older = client( room, { hello: false }, new Y.Doc() );
 		settle();
 		assert.strictEqual( older.closedByServer, true );
+		// Subscribing again would not help, so the client must not retry.
+		assert.strictEqual( older.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
 		assert.strictEqual( first.text(), 'Hello' );
+	} );
+
+	it( 'keeps the edits of a client that was offline during the rotation', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello world' );
+		settle();
+		// The offline tab edits the same paragraph as the online one.
+		const offlineDoc = new Y.Doc();
+		Y.applyUpdate( offlineDoc, Y.encodeStateAsUpdate( first.doc ) );
+		( offlineDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' offline' );
+
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		first.type( '!' );
+		settle();
+
+		const returning = client( room, { unsyncedEdits: true }, offlineDoc );
+		settle();
+		assert.deepStrictEqual(
+			returning.received.map( message => message.kind ),
+			[ 'replace' ]
+		);
+		assert.strictEqual( returning.closedByServer, false );
+		assert.strictEqual( first.text(), 'Hello offline world!' );
+		assert.strictEqual( returning.text(), 'Hello offline world!' );
+		assert.strictEqual( generationOf( returning.doc ), 1 );
+	} );
+
+	it( 'keeps an edit that left a client after the server sent it the new document', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const second = client( room );
+		first.type( 'Hello' );
+		settle();
+		first.churn( 200 );
+		// The server commits, but `replace` has not reached the second tab
+		// when it undoes the hold and edits.
+		second.delayReplace = true;
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+		second.holding = false;
+		second.type( ' late' );
+		second.delayReplace = false;
+		settle();
+
+		assert.strictEqual( generationOf( second.doc ), 1 );
+		assert.strictEqual( first.text(), 'Hello late' );
+		assert.strictEqual( second.text(), 'Hello late' );
+	} );
+
+	it( 'closes a stale client with unsynced edits that it cannot bridge, so the user can reload', async () => {
+		rotationSettings.bridgeMs = 0;
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		settle();
+		const offlineDoc = new Y.Doc();
+		Y.applyUpdate( offlineDoc, Y.encodeStateAsUpdate( first.doc ) );
+		( offlineDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).insert( 5, ' offline' );
+		first.churn( 200 );
+		await run( 100 );
+		assert.strictEqual( getPostRoomGeneration( room ), 1 );
+
+		const withEdits = client( room, { unsyncedEdits: true }, offlineDoc );
+		settle();
+		assert.strictEqual( withEdits.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+		assert.deepStrictEqual( withEdits.received, [] );
+		assert.strictEqual( withEdits.text(), 'Hello offline' );
+
+		// Without unsynced edits, the client gets the current document.
+		const staleDoc = new Y.Doc();
+		Y.applyUpdate( staleDoc, Y.encodeStateAsUpdate( offlineDoc ) );
+		const withoutEdits = client( room, {}, staleDoc );
+		settle();
+		assert.strictEqual( withoutEdits.closedByServer, false );
+		assert.strictEqual( withoutEdits.text(), 'Hello' );
+	} );
+
+	it( 'keeps the document of a rotated room after every client left', async () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		first.type( 'Hello' );
+		settle();
+		// The persisted document, from before the rotation.
+		const persisted = new Y.Doc();
+		Y.applyUpdate( persisted, Y.encodeStateAsUpdate( first.doc ) );
+		first.churn( 200 );
+		await run( 100 );
+		first.type( ' unsaved' );
+		settle();
+		first.disconnect();
+		clients.delete( first );
+
+		const next = client( room, {}, persisted );
+		settle();
+		assert.strictEqual( generationOf( next.doc ), 1 );
+		assert.strictEqual( next.text(), 'Hello unsaved' );
 	} );
 
 	it( 'moves the room to a newer generation that arrives after an older one', () => {

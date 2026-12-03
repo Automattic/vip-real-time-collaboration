@@ -6,6 +6,7 @@ import { addAction, hasAction } from '@wordpress/hooks';
 import { __ } from '@wordpress/i18n';
 import { WebsocketProvider, type WebsocketProviderOptions } from 'y-websocket';
 
+import { ROOM_DOCUMENT_REPLACED_CLOSE_CODE } from '../websocket-server/rotation-protocol';
 import { createRoomRotation } from '@/document-rotation';
 import { createSharedWebSocketAdapter } from '@/shared-websocket';
 import {
@@ -433,7 +434,19 @@ export function createWebSocketConnection(
 			 */
 			const roomName = `site-${ BLOG_ID ?? 1 }/${ objectType }-${ objectId ?? 'collection' }`;
 			// Gutenberg offers rotation hooks for entities, not collections.
-			const rotation = createRoomRotation( ydoc, documentRotation, flushLocalUpdates );
+			// Set when this tab could not replace its document, see `document-rotation.ts`.
+			let documentReplaceFailed = false;
+			const rotation = createRoomRotation( ydoc, documentRotation, flushLocalUpdates, {
+				reconnect: () => provider.ws?.close(),
+				stop: () => {
+					documentReplaceFailed = true;
+					if ( provider.ws ) {
+						provider.ws.close();
+					} else {
+						handleConnectionClose( null );
+					}
+				},
+			} );
 			const options = {
 				...config.options,
 				awareness,
@@ -482,7 +495,9 @@ export function createWebSocketConnection(
 			const handleConnectionClose = ( event: CloseEvent | null ): void => {
 				const closeCode = event?.code;
 				const closeScope = getWebSocketCloseScope( event );
-				const closePolicy = getWebSocketClosePolicy( closeScope, closeCode, roomLimitExceeded );
+				const closePolicy = documentReplaceFailed
+					? getWebSocketClosePolicy( 'room', ROOM_DOCUMENT_REPLACED_CLOSE_CODE )
+					: getWebSocketClosePolicy( closeScope, closeCode, roomLimitExceeded );
 				hasConnectionError = true;
 				const shouldRetry = closePolicy.shouldRetry;
 				if ( closeScope === 'room' ) {

@@ -29,8 +29,8 @@ export interface RoomWorkerReply {
 	done?: RoomWorkResult;
 	/** Frames for clients, in send order. */
 	sends: Array< [ id: number, frame: RoomFrame ] >;
-	/** Connections that the room closed without a `close` request. */
-	closed: number[];
+	/** Connections that the room closed without a `close` request, with the close code the room gave. */
+	closed: Array< [ id: number, code: number | undefined ] >;
 	/** Rotations that ended, for metrics. */
 	rotations?: RotationRecord[];
 }
@@ -48,7 +48,7 @@ setRotationReporter( record => {
 
 const connections = new Map< number, RoomConnection >();
 let sends: RoomWorkerReply[ 'sends' ] = [];
-let closed: number[] = [];
+let closed: RoomWorkerReply[ 'closed' ] = [];
 let rotations: RotationRecord[] = [];
 let handlingRequest = false;
 let flushScheduled = false;
@@ -90,9 +90,9 @@ function open( id: number, room: string, onDone: ( result: RoomWorkResult ) => v
 			// The main thread closes the connection when a send to the client fails.
 			callback?.();
 		},
-		onClose: () => {
+		onClose: code => {
 			if ( connections.delete( id ) ) {
-				closed.push( id );
+				closed.push( [ id, code ] );
 				scheduleFlush();
 			}
 		},

@@ -1,0 +1,151 @@
+import * as decoding from 'lib0/decoding';
+import assert from 'node:assert';
+import { describe, it } from 'node:test';
+import * as Yjs from 'yjs';
+
+import {
+	CAPABILITY_ROTATION,
+	decodeClientRotationMessage,
+	encodeServerRotationMessage,
+	ROTATION_MESSAGE_TYPE,
+	type ClientRotationMessage,
+} from '../../websocket-server/rotation-protocol';
+import {
+	createRoomRotation,
+	MAX_REPLACE_ATTEMPTS,
+	type DocumentRotation,
+} from '../document-rotation';
+
+import type { WebsocketProvider } from 'y-websocket';
+
+/** A socket class that records what it sends. */
+class RecordingSocket {
+	public static sent: Uint8Array[] = [];
+
+	public send( data: Uint8Array ): void {
+		RecordingSocket.sent.push( data );
+	}
+}
+
+function createProvider() {
+	const listeners = new Map< string, ( ...args: unknown[] ) => void >();
+	const provider = {
+		synced: true,
+		messageHandlers: [] as unknown[],
+		ws: { send: ( data: Uint8Array ) => RecordingSocket.sent.push( data ) },
+		on: ( event: string, listener: ( ...args: unknown[] ) => void ) =>
+			listeners.set( event, listener ),
+		off: ( event: string ) => listeners.delete( event ),
+		emit: ( event: string, ...args: unknown[] ) => listeners.get( event )?.( ...args ),
+	};
+	return provider;
+}
+
+function deliver( provider: { messageHandlers: unknown[] }, payload: Uint8Array ): void {
+	const decoder = decoding.createDecoder( payload );
+	decoding.readVarUint( decoder );
+	// eslint-disable-next-line security/detect-object-injection
+	( provider.messageHandlers[ ROTATION_MESSAGE_TYPE ] as ( e: unknown, d: unknown ) => void )(
+		null,
+		decoder
+	);
+}
+
+function setup( replace: DocumentRotation[ 'replace' ] ) {
+	RecordingSocket.sent = [];
+	const doc = new Yjs.Doc();
+	doc.getMap( 'state' ).set( 'generation', 0 );
+	const hooks: string[] = [];
+	const calls: string[] = [];
+	const rotation = createRoomRotation(
+		doc,
+		{
+			hold: () => hooks.push( 'hold' ),
+			release: () => hooks.push( 'release' ),
+			rebuild: () => new Uint8Array( [ 1 ] ),
+			replace,
+		},
+		undefined,
+		{ reconnect: () => calls.push( 'reconnect' ), stop: () => calls.push( 'stop' ) }
+	);
+	const Socket = rotation.wrapWebSocketClass( RecordingSocket as unknown as typeof WebSocket );
+	const socket = new ( Socket as unknown as new () => RecordingSocket )();
+	const provider = createProvider();
+	rotation.attach( provider as unknown as WebsocketProvider );
+
+	/** The hello that the next message of the connection sends, if any. */
+	const nextHello = (): ClientRotationMessage | null => {
+		RecordingSocket.sent = [];
+		socket.send( new Uint8Array( [ 0 ] ) );
+		const first = RecordingSocket.sent[ 0 ] as Uint8Array;
+		return first[ 0 ] === ROTATION_MESSAGE_TYPE ? decodeClientRotationMessage( first ) : null;
+	};
+	return { doc, hooks, calls, provider, nextHello };
+}
+
+const replaceMessage = ( rotationId: number ) =>
+	encodeServerRotationMessage( {
+		kind: 'replace',
+		rotationId,
+		generation: 1,
+		update: new Uint8Array( [ 1 ] ),
+	} );
+
+describe( 'document rotation client', () => {
+	it( 'keeps the edits and asks for the document again when a replacement fails', async () => {
+		const { hooks, calls, provider, nextHello } = setup( () =>
+			Promise.reject( new Error( 'Unusable document' ) )
+		);
+		assert.deepStrictEqual( nextHello(), {
+			kind: 'hello',
+			capabilities: CAPABILITY_ROTATION,
+			unsyncedEdits: false,
+			generation: 0,
+		} );
+
+		deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId: 7 } ) );
+		deliver( provider, replaceMessage( 7 ) );
+		await new Promise( resolve => setTimeout( resolve, 0 ) );
+
+		assert.deepStrictEqual( hooks, [ 'hold', 'release' ] );
+		assert.deepStrictEqual( calls, [ 'reconnect' ] );
+		// The server stopped reading the connection, so it may not have the
+		// released edits.
+		assert.deepStrictEqual( nextHello(), {
+			kind: 'hello',
+			capabilities: CAPABILITY_ROTATION,
+			unsyncedEdits: true,
+			generation: 0,
+		} );
+
+		// The server sends the document again, to the stale client.
+		for ( let attempt = 2; attempt <= MAX_REPLACE_ATTEMPTS; attempt++ ) {
+			deliver( provider, replaceMessage( 0 ) );
+			// eslint-disable-next-line no-await-in-loop -- One replacement at a time.
+			await new Promise( resolve => setTimeout( resolve, 0 ) );
+		}
+		assert.deepStrictEqual( calls, [ 'reconnect', 'reconnect', 'stop' ] );
+	} );
+
+	it( 'tells the server about edits made while not synced', () => {
+		const { doc, provider, nextHello } = setup( () => Promise.resolve() );
+		const edit = ( origin: unknown ) =>
+			doc.transact( () => doc.getMap( 'document' ).set( 'title', String( origin ) ), origin );
+
+		provider.synced = false;
+		// Loading a persisted document, and changes from the server, are not edits.
+		edit( null );
+		edit( 'syncManager' );
+		edit( provider );
+		assert.strictEqual( ( nextHello() as { unsyncedEdits: boolean } ).unsyncedEdits, false );
+
+		edit( 'gutenberg' );
+		assert.strictEqual( ( nextHello() as { unsyncedEdits: boolean } ).unsyncedEdits, true );
+
+		provider.synced = true;
+		provider.emit( 'sync', true );
+		assert.strictEqual( ( nextHello() as { unsyncedEdits: boolean } ).unsyncedEdits, false );
+		edit( 'gutenberg' );
+		assert.strictEqual( nextHello(), null );
+	} );
+} );

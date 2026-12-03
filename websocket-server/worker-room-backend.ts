@@ -69,7 +69,7 @@ interface PendingRequest {
 interface WorkerConnection {
 	handlers: RoomConnectionHandlers;
 	/** Report the close to the session one time. */
-	finish: () => void;
+	finish: ( code?: number ) => void;
 	paused: boolean;
 }
 
@@ -206,10 +206,10 @@ class RoomWorker {
 		this.nextConnectionId += 1;
 
 		let finished = false;
-		const finish = (): void => {
+		const finish = ( code?: number ): void => {
 			if ( ! finished ) {
 				finished = true;
-				handlers.onClose();
+				handlers.onClose( code );
 			}
 		};
 
@@ -367,8 +367,8 @@ class RoomWorker {
 		for ( const rotation of reply.rotations ?? [] ) {
 			recordDocRotation( rotation );
 		}
-		for ( const id of reply.closed ) {
-			this.remove( id )?.finish();
+		for ( const [ id, code ] of reply.closed ) {
+			this.remove( id )?.finish( code );
 		}
 		if ( ! reply.done ) {
 			return;

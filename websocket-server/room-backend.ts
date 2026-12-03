@@ -27,8 +27,12 @@ export interface RoomFrame {
 export interface RoomConnectionHandlers {
 	/** Send one frame to the client. */
 	send: ( frame: RoomFrame, callback?: ( error?: Error ) => void ) => void;
-	/** The connection closed, either through `close()` or because the room closed it. */
-	onClose: () => void;
+	/**
+	 * The connection closed, either through `close()` or because the room
+	 * closed it. A room that closes a connection for good gives the close code
+	 * for the client. Without a code, the client subscribes again.
+	 */
+	onClose: ( code?: number ) => void;
 	/**
 	 * Stop and restart reading from the client. A backend that falls behind
 	 * calls `pause`, and it calls `resume` one time for each `pause`.
@@ -79,7 +83,8 @@ export const localRoomBackend: RoomBackend = {
 		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
 			send( encodeFrame( room, payload ), callback );
 		} );
-		roomSocket.once( 'close', onClose );
+		// The close event carries the code of the WebSocket close, not a room close code.
+		roomSocket.once( 'close', () => onClose() );
 
 		const measure = ( work: () => void, onDone?: RoomWorkCallback ): void => {
 			const connectionsBefore = roomConnectionCount( room );

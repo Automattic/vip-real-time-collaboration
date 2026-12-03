@@ -1,3 +1,5 @@
+import { ROOM_DOCUMENT_REPLACED_CLOSE_CODE } from '../websocket-server/rotation-protocol';
+
 import type { ConnectionErrorCode } from '@/types/sync';
 
 export type WebSocketCloseScope = 'physical' | 'room';
@@ -39,6 +41,15 @@ export function getWebSocketClosePolicy(
 	}
 
 	if ( scope === 'room' ) {
+		if ( code === ROOM_DOCUMENT_REPLACED_CLOSE_CODE ) {
+			// The tab cannot follow the room to its current document. Gutenberg
+			// asks the user to refresh, and keeps the content until then.
+			return {
+				shouldRetry: false,
+				errorCode: 'protocol-mismatch',
+				includeRetryMetadata: false,
+			};
+		}
 		const shouldRetry = code === 4005;
 		return {
 			shouldRetry,
