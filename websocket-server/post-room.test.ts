@@ -353,6 +353,7 @@ describe( 'post room document rotation', () => {
 			thresholdBytes: 2000,
 			cooldownMs: 0,
 			timeoutMs: 200,
+			staleClientTimeoutMs: 200,
 			checkDebounceMs: 10,
 			checkMaxWaitMs: 20,
 		} );
@@ -785,7 +786,7 @@ describe( 'post room document rotation', () => {
 
 		// A frozen tab: it reads nothing that the server sends.
 		const frozen = new Client( room, { unsyncedEdits: true }, offlineDoc );
-		await run( rotationSettings.timeoutMs + 50 );
+		await run( rotationSettings.staleClientTimeoutMs + 50 );
 		assert.strictEqual( frozen.closedByServer, true );
 		assert.notStrictEqual( frozen.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
 		assert.strictEqual( first.text(), 'Hello' );

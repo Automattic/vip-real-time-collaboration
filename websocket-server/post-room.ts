@@ -117,8 +117,17 @@ export interface RotationSettings {
 	thresholdBytes: number;
 	/** Time after a rotation, or a failed attempt, before the room can rotate again. */
 	cooldownMs: number;
-	/** Time a rotation can take before every client is released. */
+	/**
+	 * Time a rotation can take before every client is released. Healthy
+	 * rotations hold for 30 to 400 ms, so this leaves room for a slow tab,
+	 * and bounds how long an edit or an undo made meanwhile waits.
+	 */
 	timeoutMs: number;
+	/**
+	 * Time a stale client of the bridged generation gets to send its edits,
+	 * which can be large after a long time offline. Only that client waits.
+	 */
+	staleClientTimeoutMs: number;
 	/** Quiet time after an update before the room measures its document. */
 	checkDebounceMs: number;
 	/** Longest time between the first update past the threshold and the measurement. */
@@ -140,7 +149,8 @@ function readIntFromEnv( name: string, defaultValue: number ): number {
 export const rotationSettings: RotationSettings = {
 	thresholdBytes: readIntFromEnv( 'VIP_RTC_WS_ROTATION_THRESHOLD_BYTES', 1024 * 1024 ),
 	cooldownMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_COOLDOWN_SECONDS', 300 ) * 1000,
-	timeoutMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_TIMEOUT_SECONDS', 10 ) * 1000,
+	timeoutMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_TIMEOUT_SECONDS', 3 ) * 1000,
+	staleClientTimeoutMs: 10_000,
 	checkDebounceMs: 1000,
 	checkMaxWaitMs: 5000,
 	bridgeMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_BRIDGE_SECONDS', 900 ) * 1000,
@@ -707,7 +717,7 @@ function replaceStaleClient( room: PostRoom, connection: PostConnection ): void 
 				log( 'warn', 'stale_client_bridge_timeout', { room: room.name } );
 				closeConnection( room, connection, true );
 			}
-		}, rotationSettings.timeoutMs );
+		}, rotationSettings.staleClientTimeoutMs );
 		timer.unref?.();
 		return;
 	}

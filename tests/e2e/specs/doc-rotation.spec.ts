@@ -6,7 +6,8 @@
  *
  *   VIP_RTC_WS_ROTATION_THRESHOLD_BYTES=16384
  *   VIP_RTC_WS_ROTATION_COOLDOWN_SECONDS=5
- *   VIP_RTC_WS_ROTATION_TIMEOUT_SECONDS=10
+ *
+ * and the default rotation timeout (VIP_RTC_WS_ROTATION_TIMEOUT_SECONDS, 3).
  *
  * Set METRICS_URL to the server's metrics endpoint. Tests that restart the
  * server need WS_RESTART_COMMAND, a shell command that restarts it.
@@ -836,6 +837,12 @@ test.describe( 'Document rotation', () => {
 		const b = await openEditor( 'editor-b', await login( browser, 'editor-b', password ), postId );
 		tabs.push( b );
 		a.tap.dropOutgoing.add( 'rebuilt' );
+		const times: Record< string, number > = {};
+		b.tap.onEvent = ( direction, kind ) => {
+			if ( direction === 'in' ) {
+				times[ kind ] ??= Date.now();
+			}
+		};
 
 		await churn( a, 0, 400 );
 		await waitForEvent( b, 'in', 'hold' );
@@ -844,6 +851,9 @@ test.describe( 'Document rotation', () => {
 		await clickParagraph( b, 'Beta paragraph.' );
 		await b.page.keyboard.type( ' typed while held', { delay: 20 } );
 		await Promise.all( [ a, b ].map( tab => waitForEvent( tab, 'in', 'release', 20_000 ) ) );
+		b.tap.onEvent = undefined;
+		// The server gives up after its timeout, 3 s by default.
+		expect( ( times.release as number ) - ( times.hold as number ) ).toBeLessThan( 4500 );
 
 		let content = await expectSameContent( [ a, b ] );
 		expect( occurrences( content, 'typed while held' ) ).toBe( 1 );
@@ -1393,6 +1403,8 @@ test.describe( 'Document rotation', () => {
 		);
 		await waitForEvent( b, 'in', 'replace' );
 		await expect( notice ).toHaveCount( 0 );
+		// A slow but healthy rotation finishes within the timeout.
+		expect( count( b.tap, 'in', 'release' ) ).toBe( 0 );
 		a.tap.latency = undefined;
 		await b.page.keyboard.type( ' and after', { delay: 20 } );
 		const content = await expectSameContent( [ a, b ] );
@@ -1428,7 +1440,7 @@ test.describe( 'Document rotation', () => {
 
 		// Every phase lasts: the leader's rebuilt document waits, and so does
 		// each tab's new document.
-		a.tap.latency = ( direction, kind ) => ( direction === 'out' && kind === 'rebuilt' ? 3000 : 0 );
+		a.tap.latency = ( direction, kind ) => ( direction === 'out' && kind === 'rebuilt' ? 1500 : 0 );
 		typists.forEach( ( tab, index ) => {
 			tab.tap.latency = ( direction, kind ) =>
 				direction === 'in' && kind === 'replace' ? 500 * ( index + 1 ) : 0;
