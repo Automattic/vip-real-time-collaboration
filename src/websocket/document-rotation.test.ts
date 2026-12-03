@@ -57,6 +57,7 @@ function setup( replace: DocumentRotation[ 'replace' ] ) {
 	doc.getMap( 'state' ).set( 'generation', 0 );
 	const hooks: string[] = [];
 	const calls: string[] = [];
+	const holdChanges: boolean[] = [];
 	const rotation = createRoomRotation(
 		doc,
 		{
@@ -66,13 +67,17 @@ function setup( replace: DocumentRotation[ 'replace' ] ) {
 			replace,
 		},
 		undefined,
-		{ reconnect: () => calls.push( 'reconnect' ), stop: () => calls.push( 'stop' ) }
+		{
+			reconnect: () => calls.push( 'reconnect' ),
+			stop: () => calls.push( 'stop' ),
+			onHoldChange: holding => holdChanges.push( holding ),
+		}
 	);
 	const Socket = rotation.wrapWebSocketClass( RecordingSocket as unknown as typeof WebSocket );
 	const connect = () => new ( Socket as unknown as new () => RecordingSocket )();
 	const socket = connect();
 	const provider = createProvider();
-	rotation.attach( provider as unknown as WebsocketProvider );
+	const detach = rotation.attach( provider as unknown as WebsocketProvider );
 
 	/** The hello that the next message of the connection sends, if any. */
 	const nextHello = ( on: RecordingSocket = socket ): ClientRotationMessage | null => {
@@ -81,7 +86,7 @@ function setup( replace: DocumentRotation[ 'replace' ] ) {
 		const first = RecordingSocket.sent[ 0 ] as Uint8Array;
 		return first[ 0 ] === ROTATION_MESSAGE_TYPE ? decodeClientRotationMessage( first ) : null;
 	};
-	return { doc, hooks, calls, provider, socket, connect, nextHello };
+	return { doc, hooks, calls, holdChanges, provider, socket, connect, nextHello, detach };
 }
 
 const replaceMessage = ( rotationId: number, missed: Uint8Array | null = null ) =>
@@ -171,6 +176,39 @@ describe( 'document rotation client', () => {
 		// not release the held edits on the old document.
 		provider.emit( 'connection-close' );
 		assert.deepStrictEqual( hooks, [ 'hold' ] );
+	} );
+
+	it( 'says when a hold starts and ends, whatever ends it', () => {
+		mock.timers.enable( { apis: [ 'setTimeout' ] } );
+		try {
+			const { holdChanges, provider, nextHello, detach } = setup( () => new Promise( () => {} ) );
+			nextHello();
+			const hold = ( rotationId: number ) =>
+				deliver( provider, encodeServerRotationMessage( { kind: 'hold', rotationId } ) );
+			hold( 7 );
+			// A hold again, as for a tab that joined during the rotation.
+			hold( 7 );
+			deliver( provider, encodeServerRotationMessage( { kind: 'release', rotationId: 7 } ) );
+			assert.deepStrictEqual( holdChanges, [ true, false ] );
+			hold( 8 );
+			provider.emit( 'connection-close' );
+			hold( 9 );
+			mock.timers.tick( 30_000 );
+			hold( 0 );
+			deliver( provider, replaceMessage( 0 ) );
+			// The room unsubscribes while it holds.
+			hold( 10 );
+			detach();
+			assert.deepStrictEqual( holdChanges, [
+				...[ true, false ],
+				...[ true, false ],
+				...[ true, false ],
+				...[ true, false ],
+				...[ true, false ],
+			] );
+		} finally {
+			mock.timers.reset();
+		}
 	} );
 
 	it( 'releases once when the hold times out before the server ends it', () => {

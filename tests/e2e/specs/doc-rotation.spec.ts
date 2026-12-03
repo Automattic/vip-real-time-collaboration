@@ -1355,6 +1355,64 @@ test.describe( 'Document rotation', () => {
 		return opened;
 	}
 
+	/** Record from now on whether the notice for a long hold shows in a tab. */
+	const watchHoldNotice = ( tab: Tab ): Promise< void > =>
+		tab.page.evaluate( () => {
+			const { select, subscribe } = ( window as any ).wp.data;
+			( window as any ).__holdNoticeShown = 0;
+			subscribe( () => {
+				const shown = select( 'core/notices' )
+					.getNotices()
+					.some( ( notice: any ) => notice.id === 'vip-rtc/document-rotation-hold' );
+				if ( shown ) {
+					( window as any ).__holdNoticeShown += 1;
+				}
+			} );
+		} );
+	const holdNoticeShown = ( tab: Tab ): Promise< number > =>
+		tab.page.evaluate( () => ( window as any ).__holdNoticeShown as number );
+
+	test( 'shows a notice while a hold lasts, without taking the focus, and removes it', async ( {
+		browser,
+		page,
+	} ) => {
+		const [ a, b ] = ( await openTabs( browser, page, 2 ) ) as [ Tab, Tab ];
+		await watchHoldNotice( b );
+		// The leader answers the hold late, so every tab holds for a while.
+		a.tap.latency = ( direction, kind ) => ( direction === 'out' && kind === 'held' ? 2000 : 0 );
+		await churn( a, 0, 400 );
+		await waitForEvent( b, 'in', 'hold' );
+		await clickParagraph( b, 'Beta paragraph.' );
+		await b.page.keyboard.type( ' held', { delay: 20 } );
+		const notice = b.page.locator( '.components-snackbar', { hasText: 'Syncing your changes…' } );
+		await expect( notice ).toBeVisible();
+		// Announced politely, and the caret stays in the paragraph.
+		await expect( b.page.locator( '#a11y-speak-polite' ) ).toContainText( 'Syncing your changes…' );
+		expect( await b.page.evaluate( () => document.activeElement?.tagName === 'IFRAME' ) ).toBe(
+			true
+		);
+		await waitForEvent( b, 'in', 'replace' );
+		await expect( notice ).toHaveCount( 0 );
+		a.tap.latency = undefined;
+		await b.page.keyboard.type( ' and after', { delay: 20 } );
+		const content = await expectSameContent( [ a, b ] );
+		expect( occurrences( content, 'Beta paragraph. held and after' ) ).toBe( 1 );
+		await expect( notice ).toHaveCount( 0 );
+		expect( await holdNoticeShown( b ) ).toBeGreaterThan( 0 );
+	} );
+
+	test( 'shows no notice for a hold of usual length', async ( { browser, page } ) => {
+		const all = await openTabs( browser, page, 2 );
+		await Promise.all( all.map( watchHoldNotice ) );
+		await churn( all[ 0 ] as Tab, 0, 400 );
+		await Promise.all( all.map( tab => waitForEvent( tab, 'in', 'replace' ) ) );
+		await expectSameContent( all );
+		await ( all[ 0 ] as Tab ).page.waitForTimeout( 1000 );
+		for ( const tab of all ) {
+			expect( await holdNoticeShown( tab ) ).toBe( 0 );
+		}
+	} );
+
 	test( 'keeps every keystroke of five users typing through each phase, with a paste and a bulk delete', async ( {
 		browser,
 		page,

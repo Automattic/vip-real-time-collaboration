@@ -18,6 +18,7 @@ import {
 import { generateUUID } from '@/utilities/crypto';
 import { WebSocketError, getErrorMessage, getTokenFetchErrorCode } from '@/utilities/error';
 import { memoizeFn } from '@/utilities/function';
+import { holdNotice } from '@/utilities/hold-notice';
 import { Logger } from '@/utilities/logger';
 import {
 	getMaxClientsPerRoom,
@@ -439,7 +440,11 @@ export function createWebSocketConnection(
 			// Gutenberg offers rotation hooks for entities, not collections.
 			// Set when this tab could not replace its document, see `document-rotation.ts`.
 			let documentReplaceFailed = false;
+			// This room's part in the notice for a long hold.
+			const holdKey = {};
 			const rotation = createRoomRotation( ydoc, documentRotation, flushLocalUpdates, {
+				onHoldChange: holding =>
+					holding ? holdNotice.start( holdKey ) : holdNotice.stop( holdKey ),
 				reconnect: () => provider.ws?.close(),
 				stop: () => {
 					documentReplaceFailed = true;

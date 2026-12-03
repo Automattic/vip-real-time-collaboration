@@ -96,6 +96,8 @@ export interface RotationConnection {
 	reconnect: () => void;
 	/** Stop the room connection for good, and ask the user to reload. */
 	stop: () => void;
+	/** The room started (true) or stopped (false) holding this tab's edits. */
+	onHoldChange?: ( holding: boolean ) => void;
 }
 
 export interface RoomRotation {
@@ -188,6 +190,7 @@ export function createRoomRotation(
 		if ( active ) {
 			clearTimeout( active.timer );
 			active = null;
+			connection?.onHoldChange?.( false );
 		}
 	}
 
@@ -247,42 +250,49 @@ export function createRoomRotation(
 		);
 	}
 
+	function hold( rotationId: number ): void {
+		if ( ! documentRotation ) {
+			send( { kind: 'abort', rotationId } );
+			return;
+		}
+		if ( ! active ) {
+			try {
+				documentRotation.hold();
+			} catch ( error: unknown ) {
+				logger.warn( 'Could not hold for a rotation', { error } );
+				send( { kind: 'abort', rotationId } );
+				return;
+			}
+		} else {
+			clearTimeout( active.timer );
+		}
+		const started = ! active;
+		active = {
+			id: rotationId,
+			timer: setTimeout( () => {
+				logger.warn( 'Rotation did not finish; releasing held edits' );
+				releaseLocally();
+			}, CLIENT_HOLD_TIMEOUT_MS ),
+		};
+		if ( started ) {
+			connection?.onHoldChange?.( true );
+		}
+		// A stale client holds until the server sends the current document,
+		// without answering.
+		if ( rotationId !== 0 ) {
+			send( { kind: 'held', rotationId } );
+		}
+	}
+
 	function handle( message: ServerRotationMessage ): void {
 		switch ( message.kind ) {
 			case 'welcome':
 				roomInstance = message.roomInstance;
 				return;
 
-			case 'hold': {
-				if ( ! documentRotation ) {
-					send( { kind: 'abort', rotationId: message.rotationId } );
-					return;
-				}
-				if ( ! active ) {
-					try {
-						documentRotation.hold();
-					} catch ( error: unknown ) {
-						logger.warn( 'Could not hold for a rotation', { error } );
-						send( { kind: 'abort', rotationId: message.rotationId } );
-						return;
-					}
-				} else {
-					clearTimeout( active.timer );
-				}
-				active = {
-					id: message.rotationId,
-					timer: setTimeout( () => {
-						logger.warn( 'Rotation did not finish; releasing held edits' );
-						releaseLocally();
-					}, CLIENT_HOLD_TIMEOUT_MS ),
-				};
-				// A stale client holds until the server sends the current
-				// document, without answering.
-				if ( message.rotationId !== 0 ) {
-					send( { kind: 'held', rotationId: message.rotationId } );
-				}
+			case 'hold':
+				hold( message.rotationId );
 				return;
-			}
 
 			case 'rebuild': {
 				if ( ! documentRotation || active?.id !== message.rotationId ) {
