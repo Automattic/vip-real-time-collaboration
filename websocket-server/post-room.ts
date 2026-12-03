@@ -324,12 +324,12 @@ function getRoom( name: string ): PostRoom {
 	return room;
 }
 
-/** Delete every post room and its documents, for tests. */
 /** Whether a room holds one post, rather than a collection or another entity. */
 export function isPostRoom( room: string ): boolean {
 	return /^site-\d+\/postType\/[^/]+-\d+$/.test( room );
 }
 
+/** Delete every post room and its documents, for tests. */
 export function deleteAllPostRoomsForTests(): void {
 	for ( const room of Array.from( rooms.values() ) ) {
 		for ( const connection of Array.from( room.connections ) ) {

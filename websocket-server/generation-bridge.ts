@@ -94,8 +94,8 @@ function createEmptyLike( type: Type ): Type {
  * changes per paragraph. Past either limit the update fails, and the client
  * keeps its edits by reloading.
  */
-export const MAX_BRIDGE_STEPS = 2_000_000;
-export const MAX_BRIDGE_CHANGES = 5_000;
+const MAX_BRIDGE_STEPS = 2_000_000;
+const MAX_BRIDGE_CHANGES = 5_000;
 
 export class GenerationBridge {
 	/** The generation of the old document. */
