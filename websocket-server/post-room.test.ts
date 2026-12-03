@@ -1125,6 +1125,45 @@ describe( 'post room document rotation', () => {
 		assert.strictEqual( other.doc.getMap( 'state' ).get( 'savedAt' ), 1 );
 	} );
 
+	it( 'checks a long chain of items from two clients quickly, without ending the room worker', () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const other = client( room );
+		first.type( 'Hello' );
+		settle();
+
+		// Each character follows the one before it, written by the other
+		// client, so no two of them merge.
+		const crafted = new Y.Doc();
+		Y.applyUpdate( crafted, Y.encodeStateAsUpdate( first.doc ) );
+		const before = Y.encodeStateVector( crafted );
+		const content = crafted.getMap( 'document' ).get( 'content' ) as Y.Text;
+		for ( let index = 0; index < 50_000; index++ ) {
+			crafted.clientID = 1_000_000 + ( index % 2 );
+			content.insert( content.length, 'x' );
+		}
+		const startTime = performance.now();
+		first.send( syncMessage( 2, Y.encodeStateAsUpdate( crafted, before ) ) );
+		const elapsed = performance.now() - startTime;
+		settle();
+
+		assert.ok( elapsed < 1000, `took ${ Math.round( elapsed ) } ms` );
+		assert.strictEqual( first.closedByServer, false );
+		assert.strictEqual( other.text().length, 'Hello'.length + 50_000 );
+	} );
+
+	it( 'applies a large paste', () => {
+		const room = uniqueRoom();
+		const first = client( room );
+		const other = client( room );
+		first.type( 'Hello' );
+		settle();
+		first.type( 'pasted '.repeat( 150_000 ) );
+		settle();
+		assert.strictEqual( first.closedByServer, false );
+		assert.strictEqual( other.text(), first.text() );
+	} );
+
 	it( 'converges after a restart without losing edits', async () => {
 		const room = uniqueRoom();
 		const first = client( room );

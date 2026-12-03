@@ -1277,8 +1277,8 @@ function handleRotationMessage(
  * Whether a sync message would change the room document's generation keys,
  * which only the server writes. Reads the update without applying it: new
  * items that set a key of the state map, and deletions of the current value.
- * A message that cannot be read changes nothing here; y-websocket-server
- * handles it.
+ * A message that cannot be decoded changes nothing here; y-websocket-server
+ * handles it. One that decodes but cannot be checked is refused.
  */
 function changesGenerationState( doc: Y.Doc, payload: Uint8Array ): boolean {
 	let decoded: ReturnType< typeof Y.decodeUpdate >;
@@ -1313,35 +1313,61 @@ function changesGenerationState( doc: Y.Doc, payload: Uint8Array ): boolean {
 			updateItems.set( `${ struct.id.client }:${ struct.id.clock }`, struct );
 		}
 	}
-	const keyOf = ( item: Y.Item, depth: number ): string | null => {
-		if ( typeof item.parent === 'string' ) {
-			return item.parent === STATE_MAP_KEY ? item.parentSub : null;
+	// The key of each item seen so far. An update can chain thousands of items,
+	// each following the one before, so the walk is a loop that reads each
+	// item once.
+	const keys = new Map< Y.Item, string | null >();
+	const keyOf = ( start: Y.Item ): string | null => {
+		const chain: Y.Item[] = [];
+		let item: Y.Item | null = start;
+		let key: string | null = null;
+		while ( item ) {
+			const known = keys.get( item );
+			if ( known !== undefined ) {
+				key = known;
+				break;
+			}
+			chain.push( item );
+			if ( typeof item.parent === 'string' ) {
+				key = item.parent === STATE_MAP_KEY ? item.parentSub : null;
+				break;
+			}
+			if ( item.parent instanceof Y.AbstractType ) {
+				key = item.parent === state ? item.parentSub : null;
+				break;
+			}
+			const origin: Y.ID | null = item.origin ?? item.rightOrigin;
+			if ( item.parent !== null || origin === null || chain.length > updateItems.size ) {
+				// A nested type, an item without a known place, or a cycle.
+				break;
+			}
+			const inUpdate = updateItems.get( `${ origin.client }:${ origin.clock }` );
+			if ( inUpdate ) {
+				item = inUpdate;
+			} else if ( origin.clock < Y.getState( doc.store, origin.client ) ) {
+				const struct = Y.getItem( doc.store, origin );
+				item = struct instanceof Y.Item ? struct : null;
+			} else {
+				item = null;
+			}
 		}
-		if ( item.parent instanceof Y.AbstractType ) {
-			return item.parent === state ? item.parentSub : null;
+		for ( const visited of chain ) {
+			keys.set( visited, key );
 		}
-		const origin = item.origin ?? item.rightOrigin;
-		if ( item.parent !== null || origin === null || depth > updateItems.size ) {
-			// A nested type, or an item without a known place.
-			return null;
-		}
-		const inUpdate = updateItems.get( `${ origin.client }:${ origin.clock }` );
-		if ( inUpdate ) {
-			return keyOf( inUpdate, depth + 1 );
-		}
-		if ( origin.clock >= Y.getState( doc.store, origin.client ) ) {
-			return null;
-		}
-		const struct = Y.getItem( doc.store, origin );
-		return struct instanceof Y.Item ? keyOf( struct, depth + 1 ) : null;
+		return key;
 	};
-	return decoded.structs.some(
-		struct =>
-			struct instanceof Y.Item &&
-			// Items that the room already has change nothing.
-			struct.id.clock >= Y.getState( doc.store, struct.id.client ) &&
-			PROTECTED_STATE_KEYS.has( keyOf( struct, 0 ) ?? '' )
-	);
+	try {
+		return decoded.structs.some(
+			struct =>
+				struct instanceof Y.Item &&
+				// Items that the room already has change nothing.
+				struct.id.clock >= Y.getState( doc.store, struct.id.client ) &&
+				PROTECTED_STATE_KEYS.has( keyOf( struct ) ?? '' )
+		);
+	} catch {
+		// Refuse what this check cannot read, rather than end the room worker.
+		return true;
+	}
 }
 
 function receive( room: PostRoom, connection: PostConnection, payload: Uint8Array ): void {
