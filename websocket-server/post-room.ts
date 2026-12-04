@@ -67,6 +67,14 @@
  * bridge could not carry an edit or the replacement is too large, a stale
  * client gets the current document instead. Clients that cannot rotate are
  * closed with `ROOM_DOCUMENT_REPLACED_CLOSE_CODE` in a rotated room.
+ *
+ * An edit that the bridge refuses partway, such as one over its change
+ * budget, stops the bridge: undoing the part it made leaves items on the
+ * shadow that the room's document does not have, and the bridge pairs the
+ * documents when it starts, so the shadow cannot be made again from the room.
+ * Stale clients of that generation then reload, keeping their content, as
+ * after the grace period. Before the shadow, the bridge refused only that
+ * edit.
  */
 
 import { docs, getYDoc, setupWSConnection } from '@y/websocket-server/utils';
