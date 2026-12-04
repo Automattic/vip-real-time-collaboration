@@ -63,7 +63,8 @@
  * after its sync step 2 gets `replace` with the shadow and the updates of the
  * previous document that it did not have. Its document then has the shadow's
  * content, so Gutenberg keeps its undo history; later edits reach it through
- * sync. After the grace period, or once the room lost its state, a stale
+ * sync. After the grace period, once the room lost its state, or when the
+ * bridge could not carry an edit or the replacement is too large, a stale
  * client gets the current document instead. Clients that cannot rotate are
  * closed with `ROOM_DOCUMENT_REPLACED_CLOSE_CODE` in a rotated room.
  */
@@ -104,8 +105,6 @@ function randomId(): number {
 	return randomInt( 1, 0xffffffff );
 }
 const MAX_REBUILD_ATTEMPTS = 3;
-/** Origin of the bridge's changes on the room's document. */
-const SHADOW_ORIGIN = 'vip-rtc-generation-bridge-shadow';
 // A document made for a rotation waits this long for its first connection.
 const ORPHAN_DOC_TIMEOUT = 60_000;
 // An empty room keeps its generation, document and cooldown this long. After
@@ -294,8 +293,8 @@ interface PostRoom {
 	 * document. False after an edit that the bridge could not carry over.
 	 */
 	shadowInStep: boolean;
-	/** A change of the shadow did not reach the room's document. The bridge stops. */
-	shadowForwardFailed: boolean;
+	/** The changes of the shadow during the edit that the bridge is carrying. */
+	shadowUpdates: Uint8Array[];
 	/**
 	 * The document of an empty rotated room. y-websocket-server drops a
 	 * document when its last connection leaves, and a rotated document exists
@@ -353,7 +352,7 @@ function getRoom( name: string ): PostRoom {
 			bridgeTimer: null,
 			shadow: null,
 			shadowInStep: false,
-			shadowForwardFailed: false,
+			shadowUpdates: [],
 			snapshot: null,
 		};
 		rooms.set( name, room );
@@ -439,7 +438,8 @@ function readStateVector( payload: Uint8Array ): Uint8Array | null {
 		decoding.readVarUint( decoder );
 		const stateVector = decoding.readVarUint8Array( decoder );
 		Y.decodeStateVector( stateVector );
-		return stateVector;
+		// A copy, so that the connection does not keep the whole message.
+		return stateVector.slice();
 	} catch {
 		return null;
 	}
@@ -610,6 +610,7 @@ function dropBridge( room: PostRoom ): void {
 	room.shadow?.destroy();
 	room.shadow = null;
 	room.shadowInStep = false;
+	room.shadowUpdates = [];
 }
 
 /** Place a connection after its generation is known or changed. */
@@ -825,17 +826,23 @@ function bridgeSyncMessage(
 		bytes = update.byteLength;
 		bridge.apply( update );
 	} catch ( error ) {
-		// A `BridgeError` leaves the new document as it was. Any other error
+		// A `BridgeError` leaves the shadow's content as it was, but the
+		// shadow may have new items for the part of the edit that was made,
+		// then undone. Those would not undo the same way on the room's
+		// document, which has changes the shadow does not, so the room never
+		// gets them, and the bridge stops if there were any. Any other error
 		// (a message that does not decode, an update that Yjs cannot apply,
 		// or a Yjs version whose internals the bridge does not know) may have
 		// left the bridge's copy out of step with the new document, so the
 		// bridge carries no more edits.
 		const expected = error instanceof BridgeError;
+		const shadowChanged = room.shadowUpdates.length > 0;
+		room.shadowUpdates = [];
 		log( 'warn', 'doc_rotation_bridge_failed', {
 			room: room.name,
 			reason: expected ? error.message : 'unexpected_error',
 		} );
-		if ( expected ) {
+		if ( expected && ! shadowChanged ) {
 			// The bridge's copy of the previous document may have the edit,
 			// which the shadow does not.
 			room.shadowInStep = false;
@@ -844,7 +851,7 @@ function bridgeSyncMessage(
 		}
 		return false;
 	}
-	if ( room.shadowForwardFailed ) {
+	if ( ! forwardShadowUpdates( room ) ) {
 		log( 'warn', 'doc_rotation_bridge_failed', { room: room.name, reason: 'forward_failed' } );
 		dropBridge( room );
 		return false;
@@ -1259,12 +1266,12 @@ function startBridge(
 	}
 	room.shadow = shadow;
 	room.shadowInStep = true;
-	room.shadowForwardFailed = false;
-	shadow.on( 'update', ( update: Uint8Array ) => forwardShadowUpdate( room, shadow, update ) );
+	room.shadowUpdates = [];
+	// Only the bridge changes the shadow. See `bridgeSyncMessage`.
+	shadow.on( 'update', ( update: Uint8Array ) => room.shadowUpdates.push( update ) );
 	log( 'info', 'doc_rotation_bridge_started', {
 		room: room.name,
 		bridge_seconds: rotationSettings.bridgeMs / 1000,
-		old_doc_bytes: Y.encodeStateAsUpdateV2( room.bridge.oldDoc ).byteLength,
 		shadow_bytes: replacement.byteLength,
 	} );
 	room.bridgeTimer = setTimeout( () => dropBridge( room ), rotationSettings.bridgeMs );
@@ -1272,25 +1279,26 @@ function startBridge(
 }
 
 /**
- * Apply a change that the bridge made on the shadow to the room's document,
- * which has every item of the shadow. The bridge refuses an edit that would
- * change the generation keys before it reaches the shadow, so this check only
- * keeps the room's document safe if that ever changes.
+ * Apply the changes that the bridge made on the shadow for one edit to the
+ * room's document, which has every item of the shadow. The bridge refuses an
+ * edit that would change the generation keys before it reaches the shadow, so
+ * this check only keeps the room's document safe if that ever changes.
+ * Returns false when the room's document did not take them.
  */
-function forwardShadowUpdate( room: PostRoom, shadow: Y.Doc, update: Uint8Array ): void {
-	if ( room.shadow !== shadow || room.shadowForwardFailed ) {
-		return;
+function forwardShadowUpdates( room: PostRoom ): boolean {
+	const updates = room.shadowUpdates;
+	room.shadowUpdates = [];
+	if ( updates.length === 0 ) {
+		return true;
 	}
+	const update = Y.mergeUpdates( updates );
 	const doc = currentDoc( room );
 	const hadPending = doc.store.pendingStructs !== null || doc.store.pendingDs !== null;
 	if ( changesGenerationState( doc, encodeSyncUpdate( update ) ) ) {
-		room.shadowForwardFailed = true;
-		return;
+		return false;
 	}
-	Y.applyUpdate( doc, update, SHADOW_ORIGIN );
-	if ( ! hadPending && ( doc.store.pendingStructs !== null || doc.store.pendingDs !== null ) ) {
-		room.shadowForwardFailed = true;
-	}
+	Y.applyUpdate( doc, update );
+	return hadPending || ( doc.store.pendingStructs === null && doc.store.pendingDs === null );
 }
 
 function abortRotation( room: PostRoom, reason: string ): void {

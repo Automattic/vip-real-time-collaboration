@@ -353,7 +353,7 @@ describe( 'post room document rotation', () => {
 			thresholdBytes: 2000,
 			cooldownMs: 0,
 			timeoutMs: 200,
-			staleClientTimeoutMs: 200,
+			staleClientTimeoutMs: 400,
 			checkDebounceMs: 10,
 			checkMaxWaitMs: 20,
 		} );
@@ -786,7 +786,10 @@ describe( 'post room document rotation', () => {
 
 		// A frozen tab: it reads nothing that the server sends.
 		const frozen = new Client( room, { unsyncedEdits: true }, offlineDoc );
-		await run( rotationSettings.staleClientTimeoutMs + 50 );
+		// It gets longer than a hold.
+		await run( rotationSettings.timeoutMs + 50 );
+		assert.strictEqual( frozen.closedByServer, false );
+		await run( rotationSettings.staleClientTimeoutMs - rotationSettings.timeoutMs );
 		assert.strictEqual( frozen.closedByServer, true );
 		assert.notStrictEqual( frozen.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
 		assert.strictEqual( first.text(), 'Hello' );
@@ -1483,6 +1486,42 @@ describe( 'post room document rotation', () => {
 			assert.strictEqual( first.text(), 'Hello kept' );
 			assert.strictEqual( typist.text(), 'Hello kept' );
 			assert.strictEqual( roomDoc.store.pendingStructs, null );
+		} );
+
+		it( 'leaves the room document as it was when a carried-over edit is too large', async () => {
+			const room = uniqueRoom();
+			const first = client( room );
+			first.type( 'keep REMOVED keep' );
+			first.doc.getMap( 'document' ).set( 'title', 'Old' );
+			settle();
+			const typistDoc = copyOf( first.doc );
+			// Offline: the same deletion, and more changes than the bridge carries.
+			typistDoc.transact( () => {
+				( typistDoc.getMap( 'document' ).get( 'content' ) as Y.Text ).delete( 5, 8 );
+				typistDoc.getMap( 'document' ).set( 'title', 'Typist' );
+				const many = typistDoc.getMap( 'many' );
+				for ( let key = 0; key < 5_001; key++ ) {
+					many.set( `k${ key }`, key );
+				}
+			} );
+			first.churn( 200 );
+			await run( 100 );
+			// After the rotation, someone deletes the same text and sets the title.
+			( first.doc.getMap( 'document' ).get( 'content' ) as Y.Text ).delete( 5, 8 );
+			first.doc.getMap( 'document' ).set( 'title', 'New' );
+			settle();
+			const roomDoc = getPostRoomDoc( room ) as Y.Doc;
+			const before = recordOf( roomDoc );
+
+			const typist = client( room, { unsyncedEdits: true }, typistDoc );
+			settle();
+			assert.strictEqual( typist.closeCode, ROOM_DOCUMENT_REPLACED_CLOSE_CODE );
+			assert.deepStrictEqual( recordOf( roomDoc ), before );
+			assert.strictEqual( first.text(), 'keep keep' );
+			assert.strictEqual( roomDoc.getMap( 'document' ).get( 'title' ), 'New' );
+			// The shadow has items for the part that was undone, which the room's
+			// document does not, so the bridge carries no more edits.
+			assert.strictEqual( getPostRoomBridgeForTests( room ), null );
 		} );
 
 		it( 'gets the current document without history once the bridge could not carry an edit', async () => {
