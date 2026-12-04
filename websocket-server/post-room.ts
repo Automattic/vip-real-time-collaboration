@@ -143,7 +143,9 @@ export interface RotationSettings {
 	 * The grace period: time after a rotation during which the room carries
 	 * edits of the previous generation into the current one, and a tab of
 	 * that generation that comes back keeps its undo history. An empty
-	 * rotated room is kept at least this long too.
+	 * rotated room is kept at least this long too. The default matches the
+	 * cooldown, so that a room keeps the documents of one previous
+	 * generation at most.
 	 */
 	bridgeMs: number;
 }
@@ -160,7 +162,7 @@ export const rotationSettings: RotationSettings = {
 	staleClientTimeoutMs: 10_000,
 	checkDebounceMs: 1000,
 	checkMaxWaitMs: 5000,
-	bridgeMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_BRIDGE_SECONDS', 900 ) * 1000,
+	bridgeMs: readIntFromEnv( 'VIP_RTC_WS_ROTATION_BRIDGE_SECONDS', 300 ) * 1000,
 };
 
 export type RotationOutcome = 'rotated' | 'aborted' | 'skipped';

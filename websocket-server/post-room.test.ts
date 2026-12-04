@@ -1606,6 +1606,11 @@ describe( 'post room document rotation', () => {
 			assert.strictEqual( shadow.isDestroyed, true );
 		} );
 
+		it( 'keeps the documents of one previous generation at most, by default', () => {
+			assert.strictEqual( defaults.bridgeMs, 300_000 );
+			assert.ok( defaults.bridgeMs <= defaults.cooldownMs );
+		} );
+
 		it( 'releases the bridge documents when the window ends, at the next rotation and when the room closes', async () => {
 			const bridgeOf = ( room: string ) => {
 				const bridge = getPostRoomBridgeForTests( room );
