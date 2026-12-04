@@ -164,6 +164,16 @@ async function metricValues( name: string ): Promise< Array< { value: number; la
 	return ( await metric.get() ).values;
 }
 
+async function restartCount( reason: string ): Promise< number > {
+	const values = await metricValues( 'wpvip_rtc_room_worker_restarts_total' );
+	return values
+		.filter( value => {
+			const labels = value.labels as Record< string, string >;
+			return labels.worker === '0' && labels.reason === reason;
+		} )
+		.reduce( ( sum, value ) => sum + value.value, 0 );
+}
+
 async function updateDurationCount(): Promise< number > {
 	const values = await metricValues( 'wpvip_rtc_message_duration_seconds' );
 	return values
@@ -405,6 +415,11 @@ describe( 'worker replacement', () => {
 	] as const ) {
 		it( `replaces a worker after a ${ fault } and lets its clients subscribe again`, async () => {
 			const baseUrl = await startServer( stallTimeout, maxHeapMb );
+			const reason = event === 'room_worker_stalled' ? 'stalled' : 'failed';
+			const otherReason = reason === 'stalled' ? 'failed' : 'stalled';
+			// The registry is shared by the tests of this file, so compare with the start values.
+			const restartsBefore = await restartCount( reason );
+			const otherRestartsBefore = await restartCount( otherReason );
 			const room = roomAt( 0 );
 			const writer = await connectClient( baseUrl, 'client-writer' );
 			const reader = await connectClient( baseUrl, 'client-reader' );
@@ -428,6 +443,8 @@ describe( 'worker replacement', () => {
 			assert.strictEqual( records[ 0 ]?.failures, 1 );
 			assert.strictEqual( records[ 0 ]?.lost_room_connections, 3 );
 			assert.match( records[ 0 ]?.error.message ?? '', errorPattern );
+			assert.strictEqual( await restartCount( reason ), restartsBefore + 1 );
+			assert.strictEqual( await restartCount( otherReason ), otherRestartsBefore );
 
 			// The new worker has no document. The writer subscribes again and sends its own copy.
 			const rejoinedReader = await connectClient( baseUrl, 'client-rejoined' );
