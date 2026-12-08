@@ -6,6 +6,7 @@ import { addAction, hasAction } from '@wordpress/hooks';
 import { __ } from '@wordpress/i18n';
 import { WebsocketProvider, type WebsocketProviderOptions } from 'y-websocket';
 
+import { setupBackgroundAwarenessRenewal } from '@/background-awareness';
 import { createSharedWebSocketAdapter } from '@/shared-websocket';
 import {
 	isDevelopment,
@@ -499,6 +500,8 @@ export function createWebSocketConnection(
 			} );
 
 			const cleanupRoomPresence = setupRoomPresence( provider, objectType, objectId );
+			const cleanupBackgroundAwareness =
+				objectId !== null ? setupBackgroundAwarenessRenewal( provider ) : () => {};
 
 			let hasConnectionError = false;
 			let lastGraceAt: number | null = null;
@@ -615,6 +618,7 @@ export function createWebSocketConnection(
 				}
 				cleanupRoomClientLimit();
 				cleanupRoomPresence();
+				cleanupBackgroundAwareness();
 				provider.off( 'connection-close', handleConnectionClose );
 				provider.off( 'status', handleStatus );
 				provider.off( 'sync', handleSync );
