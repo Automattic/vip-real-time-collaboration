@@ -45,7 +45,7 @@ export interface WebSocketConnectionConfig {
 interface WebSocketConnectionDependencies {
 	PhysicalWebSocket?: typeof WebSocket;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry?: ( delayInMs: number ) => Promise< void >;
+	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
 }
 
 const defaultResult: ProviderCreatorResult = {
@@ -89,12 +89,22 @@ async function fetchAuthToken( syncObjectType: string, syncObjectId: string ): P
 const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
 
 /**
- * y-websocket emits `status: 'connected'` on raw WebSocket open before the
- * application-level handshake fully settles. Delay retry-state reset briefly
- * so server-side rejections (for example 4002 / 4003) do not immediately drop
- * the reconnect loop back to its shortest interval.
+ * Minimum elapsed retry wait before returning to the tab can wake it early.
+ * Matches the 2s base backoff so rapid tab-switching cannot bypass backoff.
  */
-const CONNECTION_STABLE_RESET_DELAY_MS = 2000;
+const MIN_VISIBLE_RETRY_GAP_MS = 2000;
+
+function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
+	return new Promise( resolve => {
+		const finish = (): void => {
+			clearTimeout( timerId );
+			signal?.removeEventListener( 'abort', finish );
+			resolve();
+		};
+		const timerId = setTimeout( finish, delayInMs );
+		signal?.addEventListener( 'abort', finish, { once: true } );
+	} );
+}
 
 /**
  * How long to let awareness (presence) settle after a change before deciding
@@ -125,9 +135,15 @@ interface ConnectOptions {
 	retryState: { attempts: number; eligible: boolean };
 	reconnectJitter: number;
 	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry: ( delayInMs: number ) => Promise< void >;
+	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
 	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
 	onFatalConnectError: ( error: unknown ) => void;
+}
+
+interface ConnectController {
+	connect: () => Promise< void >;
+	wakeRetry: () => void;
+	cancelRetry: () => void;
 }
 
 /**
@@ -145,11 +161,13 @@ function createConnect( {
 	waitBeforeRetry,
 	onTokenFetchFailure,
 	onFatalConnectError,
-}: ConnectOptions ): () => Promise< void > {
+}: ConnectOptions ): ConnectController {
 	let hasAttemptedConnect = false;
+	let retryStartedAt = 0;
+	let retryAbort: AbortController | null = null;
 
 	const connect = async (): Promise< void > => {
-		if ( ! retryState.eligible ) {
+		if ( ! retryState.eligible || retryAbort !== null ) {
 			return;
 		}
 
@@ -158,7 +176,13 @@ function createConnect( {
 			logger.warn(
 				`Attempting to reconnect to WebSocket in ${ Math.floor( backoffDelayInMs / 1000 ) }s...`
 			);
-			await waitBeforeRetry( backoffDelayInMs );
+			retryStartedAt = Date.now();
+			retryAbort = new AbortController();
+			try {
+				await waitBeforeRetry( backoffDelayInMs, retryAbort.signal );
+			} finally {
+				retryAbort = null;
+			}
 			if ( ! retryState.eligible ) {
 				return;
 			}
@@ -206,7 +230,17 @@ function createConnect( {
 		}
 	};
 
-	return connect;
+	const wakeRetry = (): void => {
+		if ( retryAbort && Date.now() - retryStartedAt >= MIN_VISIBLE_RETRY_GAP_MS ) {
+			retryAbort.abort();
+		}
+	};
+
+	const cancelRetry = (): void => {
+		retryAbort?.abort();
+	};
+
+	return { connect, wakeRetry, cancelRetry };
 }
 
 /**
@@ -361,9 +395,7 @@ export function createWebSocketConnection(
 	dependencies: WebSocketConnectionDependencies = {}
 ): ProviderCreator {
 	const fetchToken = dependencies.fetchToken ?? fetchAuthToken;
-	const waitBeforeRetry =
-		dependencies.waitBeforeRetry ??
-		( ( delayInMs: number ) => new Promise( resolve => setTimeout( resolve, delayInMs ) ) );
+	const waitBeforeRetry = dependencies.waitBeforeRetry ?? defaultWaitBeforeRetry;
 	// One jitter for every room on this page. See `MAX_RECONNECT_JITTER`.
 	const reconnectJitter = Math.random() * MAX_RECONNECT_JITTER;
 	const providerOptions: WebsocketProviderOptions = {
@@ -432,7 +464,11 @@ export function createWebSocketConnection(
 			};
 			const provider = new WebsocketProvider( config.serverUrl, roomName, ydoc, options );
 			const retryState = { attempts: 0, eligible: true };
-			let connect: () => Promise< void > = async () => {};
+			let connectController: ConnectController = {
+				connect: async () => {},
+				wakeRetry: () => {},
+				cancelRetry: () => {},
+			};
 
 			// Set when this connection voluntarily yields its slot because the room
 			// is over its configured connection limit (see `setupRoomClientLimit`).
@@ -464,14 +500,15 @@ export function createWebSocketConnection(
 
 			const cleanupRoomPresence = setupRoomPresence( provider, objectType, objectId );
 
-			let attemptsResetTimerId: ReturnType< typeof setTimeout > | null = null;
 			let hasConnectionError = false;
+			let lastGraceAt: number | null = null;
 
 			const handleConnectionClose = ( event: CloseEvent | null ): void => {
 				const closeCode = event?.code;
 				const closeScope = getWebSocketCloseScope( event );
 				const closePolicy = getWebSocketClosePolicy( closeScope, closeCode, roomLimitExceeded );
 				hasConnectionError = true;
+				lastGraceAt = null;
 				const shouldRetry = closePolicy.shouldRetry;
 				if ( closeScope === 'room' ) {
 					const details = {
@@ -507,7 +544,7 @@ export function createWebSocketConnection(
 
 				// A room-limit yield is terminal — do not reconnect (see above).
 				if ( shouldRetry ) {
-					void connect().catch( () => {} );
+					void connectController.connect().catch( () => {} );
 				}
 			};
 
@@ -515,19 +552,6 @@ export function createWebSocketConnection(
 
 			// Listen to y-websocket's status event for connecting/connected states
 			const handleStatus = ( event: ConnectionStatus ): void => {
-				if ( event.status === 'connected' ) {
-					if ( attemptsResetTimerId !== null ) {
-						clearTimeout( attemptsResetTimerId );
-					}
-					attemptsResetTimerId = setTimeout( () => {
-						retryState.attempts = 1;
-						attemptsResetTimerId = null;
-					}, CONNECTION_STABLE_RESET_DELAY_MS );
-				} else if ( attemptsResetTimerId !== null ) {
-					clearTimeout( attemptsResetTimerId );
-					attemptsResetTimerId = null;
-				}
-
 				/*
 				 * Skip 'disconnected' status - handled in connection-close above to preserve error details.
 				 * y-websocket emits 'connection-close' (with error code) then 'status: disconnected' (no error).
@@ -543,14 +567,40 @@ export function createWebSocketConnection(
 			provider.on( 'status', handleStatus );
 
 			// 'sync' is the first event that proves the server accepted this client
-			// into the room. Clear the retained error and emit a single 'connected'.
+			// into the room. Reset backoff attempts, clear any retained error, and
+			// emit a single 'connected'.
 			const handleSync = ( synced: boolean ): void => {
-				if ( synced && hasConnectionError ) {
+				if ( ! synced ) {
+					return;
+				}
+				retryState.attempts = 1;
+				if ( hasConnectionError ) {
 					hasConnectionError = false;
 					syncStatusEmitter.emit( { status: 'connected' } );
 				}
 			};
 			provider.on( 'sync', handleSync );
+
+			// When returning to the tab: grant a connected socket one 30s grace window
+			// (until a real message or reconnect updates wsLastMessageReceived), or
+			// wake a stalled retry wait.
+			const handleVisibilityChange = (): void => {
+				if ( document.visibilityState !== 'visible' ) {
+					return;
+				}
+				if ( provider.wsconnected ) {
+					if ( provider.wsLastMessageReceived !== lastGraceAt ) {
+						const now = Date.now();
+						provider.wsLastMessageReceived = now;
+						lastGraceAt = now;
+					}
+					return;
+				}
+				connectController.wakeRetry();
+			};
+			if ( typeof document !== 'undefined' ) {
+				document.addEventListener( 'visibilitychange', handleVisibilityChange );
+			}
 
 			let disposed = false;
 			const disposeProvider = (): void => {
@@ -559,9 +609,9 @@ export function createWebSocketConnection(
 				}
 				disposed = true;
 				retryState.eligible = false;
-				if ( attemptsResetTimerId !== null ) {
-					clearTimeout( attemptsResetTimerId );
-					attemptsResetTimerId = null;
+				connectController.cancelRetry();
+				if ( typeof document !== 'undefined' ) {
+					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
 				cleanupRoomClientLimit();
 				cleanupRoomPresence();
@@ -572,7 +622,7 @@ export function createWebSocketConnection(
 				provider.destroy();
 			};
 
-			connect = createConnect( {
+			connectController = createConnect( {
 				provider,
 				syncObjectType: objectType,
 				syncObjectId: objectId ?? 'collection',
@@ -608,11 +658,11 @@ export function createWebSocketConnection(
 						previousReconnectFunction();
 					}
 
-					void connect().catch( () => {} );
+					void connectController.connect().catch( () => {} );
 				};
 			}
 
-			await connect();
+			await connectController.connect();
 
 			return {
 				destroy: disposeProvider,
