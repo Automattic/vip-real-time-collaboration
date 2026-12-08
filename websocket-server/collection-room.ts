@@ -52,10 +52,6 @@ const SYNC_STEP1 = 0;
 const SYNC_STEP2 = 1;
 const SYNC_UPDATE = 2;
 
-// An awareness message that contains zero clients. A tab applies it as a no-op.
-const KEEPALIVE_MESSAGE = Uint8Array.of( 1, 1, 0 );
-const KEEPALIVE_INTERVAL_MS = 15_000;
-
 // A save update holds two small items and is below 100 bytes.
 const MAX_SAVE_UPDATE_BYTES = 1024;
 
@@ -81,7 +77,6 @@ interface CollectionSocket {
 interface CollectionRoom {
 	doc: Y.Doc;
 	sockets: Set< CollectionSocket >;
-	keepalive: ReturnType< typeof setInterval >;
 }
 
 // A room worker holds its own copy of this state. That is correct, because one
@@ -157,14 +152,7 @@ export function setupCollectionConnection( socket: CollectionSocket, roomName: s
 
 		const sockets: CollectionRoom[ 'sockets' ] = new Set();
 
-		// The y-websocket client closes a connection that receives no message for 30
-		// seconds. The normal path satisfies it with awareness broadcasts, which this
-		// room does not relay, so the server sends a keepalive message.
-		const keepalive = setInterval( () => {
-			sockets.forEach( target => send( target, KEEPALIVE_MESSAGE ) );
-		}, KEEPALIVE_INTERVAL_MS );
-
-		room = { doc, sockets, keepalive };
+		room = { doc, sockets };
 		rooms.set( roomName, room );
 	}
 
@@ -174,7 +162,6 @@ export function setupCollectionConnection( socket: CollectionSocket, roomName: s
 	socket.on( 'close', () => {
 		sockets.delete( socket );
 		if ( sockets.size === 0 && rooms.get( roomName ) === room ) {
-			clearInterval( room.keepalive );
 			rooms.delete( roomName );
 			doc.destroy();
 		}
