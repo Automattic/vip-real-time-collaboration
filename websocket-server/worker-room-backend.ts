@@ -18,7 +18,7 @@
 
 import { extname, join } from 'node:path';
 import { Worker, type Transferable } from 'node:worker_threads';
-import { Gauge, Histogram } from 'prom-client';
+import { Counter, Gauge, Histogram } from 'prom-client';
 
 import {
 	MAX_ROOM_WORKER_RESTARTS,
@@ -122,6 +122,14 @@ const waitHistogram = new Histogram( {
 	name: 'wpvip_rtc_room_worker_wait_seconds',
 	help: 'Time a request waited for its room worker, without the time the worker handled it',
 	buckets: [ 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 3, 10 ], // 100µs to 10s
+} );
+
+// The gauges keep the `worker` label of a replaced worker, so they do not show
+// a replacement. This counter does.
+const restartCounter = new Counter( {
+	name: 'wpvip_rtc_room_worker_restarts_total',
+	help: 'Total number of times a room worker was replaced after it failed or stalled',
+	labelNames: [ 'worker', 'reason' ],
 } );
 
 /** A room must map to the same worker for each client, so the hash must not vary between calls. */
@@ -300,6 +308,10 @@ class RoomWorker {
 			worker: this.label,
 			failures: this.failureTimes.length,
 			lost_room_connections: lostConnections.length,
+		} );
+		restartCounter.inc( {
+			worker: this.label,
+			reason: event === 'room_worker_stalled' ? 'stalled' : 'failed',
 		} );
 		// A request that always fails the worker would restart it without end.
 		// Stop the process, as an uncaught exception in the main thread does.
