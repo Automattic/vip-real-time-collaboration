@@ -48,6 +48,18 @@ function getConnectionErrorMessage(
 	errorCode: ConnectionErrorCode | undefined,
 	isAdmin: boolean
 ): ConnectionErrorMessage {
+	if ( errorCode === 'authentication-retries-stopped' ) {
+		// The provider has stopped retrying the denied token request, so the copy
+		// must not promise a retry countdown.
+		return {
+			title: __( 'Unable to connect', 'vip-real-time-collaboration' ),
+			body: __(
+				"Real-time collaboration couldn't verify your login or permissions. It reconnects automatically after you log in again. If it doesn't, check that you have access to edit this post, then reload the page.",
+				'vip-real-time-collaboration'
+			),
+		};
+	}
+
 	if ( errorCode === 'room-connection-limit-exceeded' ) {
 		// Client-side per-room connection cap. This yield is terminal — the
 		// client does not auto-reconnect — so the copy must not promise a retry.
