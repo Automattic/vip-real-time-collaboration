@@ -148,6 +148,7 @@ interface ConnectController {
 	connect: () => Promise< void >;
 	wakeRetry: () => void;
 	cancelRetry: () => void;
+	resume: () => void;
 }
 
 /**
@@ -169,6 +170,7 @@ function createConnect( {
 	let hasAttemptedConnect = false;
 	let retryStartedAt = 0;
 	let retryAbort: AbortController | null = null;
+	let stopped = false;
 
 	const connect = async (): Promise< void > => {
 		if ( ! retryState.eligible || retryAbort !== null ) {
@@ -214,6 +216,7 @@ function createConnect( {
 					errorCode === 'authentication-failed' &&
 					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD
 				) {
+					stopped = true;
 					onTokenFetchFailure( 'authentication-retries-stopped', false );
 					return;
 				}
@@ -255,8 +258,30 @@ function createConnect( {
 		retryAbort?.abort();
 	};
 
-	return { connect, wakeRetry, cancelRetry };
+	// Try once, without a backoff, after the room stopped on an auth denial.
+	// `attempts` stays past the threshold, so another denial stops it again.
+	const resume = (): void => {
+		if ( ! stopped ) {
+			return;
+		}
+		stopped = false;
+		hasAttemptedConnect = false;
+		void connect().catch( () => {} );
+	};
+
+	return { connect, wakeRetry, cancelRetry, resume };
 }
+
+/**
+ * The `resume` function of every room open on this page. After a new login,
+ * including one in another tab, the next Heartbeat tick fails its stale nonce
+ * and fires `heartbeat.nonces-expired`, so a room stopped on an auth denial
+ * tries once more.
+ */
+const resumeAfterLogin = new Set< () => void >();
+addAction( 'heartbeat.nonces-expired', 'vip-rtc/resume-after-login', () => {
+	resumeAfterLogin.forEach( resume => resume() );
+} );
 
 /**
  * Wire up cooperative, client-side enforcement of the per-room collaborator
@@ -483,6 +508,7 @@ export function createWebSocketConnection(
 				connect: async () => {},
 				wakeRetry: () => {},
 				cancelRetry: () => {},
+				resume: () => {},
 			};
 
 			// Set when this connection voluntarily yields its slot because the room
@@ -630,6 +656,7 @@ export function createWebSocketConnection(
 				disposed = true;
 				retryState.eligible = false;
 				connectController.cancelRetry();
+				resumeAfterLogin.delete( connectController.resume );
 				if ( typeof document !== 'undefined' ) {
 					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
@@ -657,6 +684,7 @@ export function createWebSocketConnection(
 					disposeProvider();
 				},
 			} );
+			resumeAfterLogin.add( connectController.resume );
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {

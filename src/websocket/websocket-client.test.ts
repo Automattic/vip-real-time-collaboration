@@ -1,3 +1,4 @@
+import { doAction } from '@wordpress/hooks';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
@@ -350,6 +351,71 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			3,
 			'the stopping denial should not schedule a retry'
 		);
+		destroyProvider( context );
+	} );
+
+	it( 'tries once per login signal after an auth stop', async () => {
+		const finishBackoffs: Array< () => void > = [];
+		const pendingFetches: Array< {
+			resolve: ( token: string ) => void;
+			reject: ( error: Error ) => void;
+		} > = [];
+		const denial = Object.assign( new Error( 'Authorization failed' ), {
+			data: { status: 403 },
+		} );
+		let fetchCount = 0;
+		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+			fetchToken: () => {
+				fetchCount += 1;
+				return fetchCount <= 4
+					? Promise.reject( denial )
+					: new Promise( ( resolve, reject ) => {
+							pendingFetches.push( { resolve, reject } );
+					  } );
+			},
+			waitBeforeRetry: () =>
+				new Promise( resolve => {
+					finishBackoffs.push( resolve );
+				} ),
+		} );
+
+		const context = await createProviderFromCreator( providerCreator, '123' );
+		const firstBackoff = finishBackoffs[ 0 ];
+		assert.ok( firstBackoff );
+		firstBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+		const secondBackoff = finishBackoffs[ 1 ];
+		assert.ok( secondBackoff );
+		secondBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+		const thirdBackoff = finishBackoffs[ 2 ];
+		assert.ok( thirdBackoff );
+		thirdBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.strictEqual( fetchCount, 4 );
+
+		// A second signal while the resumed request is in flight does nothing.
+		doAction( 'heartbeat.nonces-expired' );
+		doAction( 'heartbeat.nonces-expired' );
+		assert.strictEqual( fetchCount, 5 );
+		pendingFetches[ 0 ]?.reject( denial );
+		await Promise.resolve();
+		await Promise.resolve();
+		const stoppedAgain = lastStatus( context.statuses );
+		assert.strictEqual( stoppedAgain.status, 'disconnected' );
+		assert.strictEqual( stoppedAgain.error?.code, 'authentication-retries-stopped' );
+		assert.strictEqual( finishBackoffs.length, 3, 'a denied resume should not schedule a retry' );
+
+		doAction( 'heartbeat.nonces-expired' );
+		assert.strictEqual( fetchCount, 6 );
+		pendingFetches[ 1 ]?.resolve( 'fresh-grant' );
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.ok( FakePhysicalWebSocket.instances[ 0 ], 'the resumed room should connect' );
 		destroyProvider( context );
 	} );
 
