@@ -287,54 +287,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		} );
 	}
 
-	for ( const statusCode of [ 401, 403 ] ) {
-		it( `continues background retries after repeated token ${ statusCode } responses`, async () => {
-			const finishBackoffs: Array< () => void > = [];
-			let fetchCount = 0;
-			const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-				data: { status: statusCode },
-			} );
-			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
-				fetchToken: () => {
-					fetchCount += 1;
-					return Promise.reject( authorizationError );
-				},
-				waitBeforeRetry: () =>
-					new Promise( resolve => {
-						finishBackoffs.push( resolve );
-					} ),
-			} );
-
-			const context = await createProviderFromCreator( providerCreator, '123' );
-			const firstBackoff = finishBackoffs[ 0 ];
-			assert.ok( firstBackoff );
-			firstBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-			const secondBackoff = finishBackoffs[ 1 ];
-			assert.ok( secondBackoff );
-			secondBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-			const thirdBackoff = finishBackoffs[ 2 ];
-			assert.ok( thirdBackoff );
-			thirdBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-
-			const failure = lastStatus( context.statuses );
-			assert.strictEqual( failure.status, 'disconnected' );
-			assert.strictEqual( failure.error?.code, 'authentication-failed' );
-			assert.strictEqual( failure.backgroundRetriesFailed, true );
-			assert.strictEqual( failure.willAutoRetryInMs, 15000 );
-			assert.strictEqual( fetchCount, 4 );
-			assert.strictEqual( finishBackoffs.length, 4 );
-			destroyProvider( context );
-		} );
-	}
-
-	it( 'keeps retrying auth errors after earlier socket failures', async () => {
+	it( 'stops auth retries at the reveal attempt after earlier socket failures', async () => {
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
@@ -381,7 +334,22 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		const authFailure = lastStatus( context.statuses );
 		assert.strictEqual( authFailure.status, 'disconnected' );
 		assert.strictEqual( authFailure.error?.code, 'authentication-failed' );
-		assert.ok( finishBackoffs[ 2 ], 'the auth denial should still schedule a retry' );
+		const thirdBackoff = finishBackoffs[ 2 ];
+		assert.ok( thirdBackoff, 'a denial before the reveal attempt should still schedule a retry' );
+		thirdBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		assert.strictEqual( fetchCount, 4 );
+		const stopped = lastStatus( context.statuses );
+		assert.strictEqual( stopped.status, 'disconnected' );
+		assert.strictEqual( stopped.error?.code, 'authentication-retries-stopped' );
+		assert.ok( ! ( 'willAutoRetryInMs' in stopped ) );
+		assert.strictEqual(
+			finishBackoffs.length,
+			3,
+			'the stopping denial should not schedule a retry'
+		);
 		destroyProvider( context );
 	} );
 

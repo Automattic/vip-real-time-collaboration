@@ -137,7 +137,10 @@ interface ConnectOptions {
 	reconnectJitter: number;
 	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
 	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
-	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
+	onTokenFetchFailure: (
+		errorCode: ConnectionError[ 'code' ],
+		includeRetryMetadata: boolean
+	) => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
 
@@ -203,8 +206,19 @@ function createConnect( {
 				) }: ${ getErrorMessage( error ) }`
 			);
 			if ( retryState.eligible ) {
+				const errorCode = getTokenFetchErrorCode( error );
+				// Stop retrying an auth denial at the attempt where Gutenberg would
+				// reveal its modal. The plugin's modal then shows the stopped state,
+				// so Gutenberg's modal never shows a countdown for an auth denial.
+				if (
+					errorCode === 'authentication-failed' &&
+					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD
+				) {
+					onTokenFetchFailure( 'authentication-retries-stopped', false );
+					return;
+				}
 				// Token fetch failures do not trigger y-websocket's connection-close event.
-				onTokenFetchFailure( getTokenFetchErrorCode( error ) );
+				onTokenFetchFailure( errorCode, true );
 				// Keep the initial provider creation detached from a REST outage.
 				void connect().catch( () => {} );
 			}
@@ -485,12 +499,15 @@ export function createWebSocketConnection(
 				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts, reconnectJitter ),
 				backgroundRetriesFailed: retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD,
 			} );
-			const handleTokenFetchFailure = ( errorCode: ConnectionError[ 'code' ] ): void => {
+			const handleTokenFetchFailure = (
+				errorCode: ConnectionError[ 'code' ],
+				includeRetryMetadata: boolean
+			): void => {
 				hasConnectionError = true;
 				const syncStatus = {
 					status: 'disconnected' as const,
 					error: new WebSocketError( errorCode ),
-					...getRetryStatusFields(),
+					...( includeRetryMetadata ? getRetryStatusFields() : {} ),
 				};
 				syncStatusEmitter.emit( syncStatus );
 			};
