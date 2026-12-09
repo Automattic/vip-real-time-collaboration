@@ -137,10 +137,8 @@ interface ConnectOptions {
 	reconnectJitter: number;
 	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
 	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
-	onTokenFetchFailure: (
-		errorCode: ConnectionError[ 'code' ],
-		includeRetryMetadata: boolean
-	) => void;
+	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
+	onAuthRetriesStopped: () => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
 
@@ -165,17 +163,19 @@ function createConnect( {
 	fetchToken,
 	waitBeforeRetry,
 	onTokenFetchFailure,
+	onAuthRetriesStopped,
 	onFatalConnectError,
 }: ConnectOptions ): ConnectController {
 	let hasAttemptedConnect = false;
 	let retryStartedAt = 0;
 	let retryAbort: AbortController | null = null;
-	let stopped = false;
+	let stoppedOnAuthDenial = false;
 
 	const connect = async (): Promise< void > => {
 		if ( ! retryState.eligible || retryAbort !== null ) {
 			return;
 		}
+		stoppedOnAuthDenial = false;
 
 		if ( hasAttemptedConnect ) {
 			const backoffDelayInMs = getBackoffDelayInMs( retryState.attempts, reconnectJitter );
@@ -209,19 +209,18 @@ function createConnect( {
 			);
 			if ( retryState.eligible ) {
 				const errorCode = getTokenFetchErrorCode( error );
-				// Stop retrying an auth denial at the attempt where Gutenberg would
-				// reveal its modal. The plugin's modal then shows the stopped state,
-				// so Gutenberg's modal never shows a countdown for an auth denial.
+				// Stop on an auth denial where Gutenberg would reveal its modal, so the
+				// plugin's modal shows the stop instead of a stale countdown.
 				if (
 					errorCode === 'authentication-failed' &&
 					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD
 				) {
-					stopped = true;
-					onTokenFetchFailure( 'authentication-retries-stopped', false );
+					stoppedOnAuthDenial = true;
+					onAuthRetriesStopped();
 					return;
 				}
 				// Token fetch failures do not trigger y-websocket's connection-close event.
-				onTokenFetchFailure( errorCode, true );
+				onTokenFetchFailure( errorCode );
 				// Keep the initial provider creation detached from a REST outage.
 				void connect().catch( () => {} );
 			}
@@ -261,10 +260,9 @@ function createConnect( {
 	// Try once, without a backoff, after the room stopped on an auth denial.
 	// `attempts` stays past the threshold, so another denial stops it again.
 	const resume = (): void => {
-		if ( ! stopped ) {
+		if ( ! stoppedOnAuthDenial ) {
 			return;
 		}
-		stopped = false;
 		hasAttemptedConnect = false;
 		void connect().catch( () => {} );
 	};
@@ -525,17 +523,22 @@ export function createWebSocketConnection(
 				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts, reconnectJitter ),
 				backgroundRetriesFailed: retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD,
 			} );
-			const handleTokenFetchFailure = (
-				errorCode: ConnectionError[ 'code' ],
-				includeRetryMetadata: boolean
-			): void => {
+			const handleTokenFetchFailure = ( errorCode: ConnectionError[ 'code' ] ): void => {
 				hasConnectionError = true;
 				const syncStatus = {
 					status: 'disconnected' as const,
 					error: new WebSocketError( errorCode ),
-					...( includeRetryMetadata ? getRetryStatusFields() : {} ),
+					...getRetryStatusFields(),
 				};
 				syncStatusEmitter.emit( syncStatus );
+			};
+			// Without retry metadata, Gutenberg leaves this error to the plugin's modal.
+			const handleAuthRetriesStopped = (): void => {
+				hasConnectionError = true;
+				syncStatusEmitter.emit( {
+					status: 'disconnected',
+					error: new WebSocketError( 'authentication-retries-stopped' ),
+				} );
 			};
 
 			const cleanupRoomClientLimit = setupRoomClientLimit( provider, roomName, exceeded => {
@@ -679,6 +682,7 @@ export function createWebSocketConnection(
 				fetchToken,
 				waitBeforeRetry,
 				onTokenFetchFailure: handleTokenFetchFailure,
+				onAuthRetriesStopped: handleAuthRetriesStopped,
 				onFatalConnectError: error => {
 					logger.critical( 'Fatal WebSocket connection failure', { error } );
 					disposeProvider();
