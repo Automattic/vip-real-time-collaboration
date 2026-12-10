@@ -138,6 +138,7 @@ interface ConnectOptions {
 	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
 	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
 	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
+	onAuthRetriesStopped: () => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
 
@@ -145,6 +146,7 @@ interface ConnectController {
 	connect: () => Promise< void >;
 	wakeRetry: () => void;
 	cancelRetry: () => void;
+	resume: () => void;
 }
 
 /**
@@ -161,16 +163,19 @@ function createConnect( {
 	fetchToken,
 	waitBeforeRetry,
 	onTokenFetchFailure,
+	onAuthRetriesStopped,
 	onFatalConnectError,
 }: ConnectOptions ): ConnectController {
 	let hasAttemptedConnect = false;
 	let retryStartedAt = 0;
 	let retryAbort: AbortController | null = null;
+	let stoppedOnAuthDenial = false;
 
 	const connect = async (): Promise< void > => {
 		if ( ! retryState.eligible || retryAbort !== null ) {
 			return;
 		}
+		stoppedOnAuthDenial = false;
 
 		if ( hasAttemptedConnect ) {
 			const backoffDelayInMs = getBackoffDelayInMs( retryState.attempts, reconnectJitter );
@@ -203,8 +208,19 @@ function createConnect( {
 				) }: ${ getErrorMessage( error ) }`
 			);
 			if ( retryState.eligible ) {
+				const errorCode = getTokenFetchErrorCode( error );
+				// Stop on an auth denial where Gutenberg would reveal its modal, so the
+				// plugin's modal shows the stop instead of a stale countdown.
+				if (
+					errorCode === 'authentication-failed' &&
+					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD
+				) {
+					stoppedOnAuthDenial = true;
+					onAuthRetriesStopped();
+					return;
+				}
 				// Token fetch failures do not trigger y-websocket's connection-close event.
-				onTokenFetchFailure( getTokenFetchErrorCode( error ) );
+				onTokenFetchFailure( errorCode );
 				// Keep the initial provider creation detached from a REST outage.
 				void connect().catch( () => {} );
 			}
@@ -241,8 +257,29 @@ function createConnect( {
 		retryAbort?.abort();
 	};
 
-	return { connect, wakeRetry, cancelRetry };
+	// Try once, without a backoff, after the room stopped on an auth denial.
+	// `attempts` stays past the threshold, so another denial stops it again.
+	const resume = (): void => {
+		if ( ! stoppedOnAuthDenial ) {
+			return;
+		}
+		hasAttemptedConnect = false;
+		void connect().catch( () => {} );
+	};
+
+	return { connect, wakeRetry, cancelRetry, resume };
 }
+
+/**
+ * The `resume` function of every room open on this page. After a new login,
+ * including one in another tab, the next Heartbeat tick fails its stale nonce
+ * and fires `heartbeat.nonces-expired`, so a room stopped on an auth denial
+ * tries once more.
+ */
+const resumeAfterLogin = new Set< () => void >();
+addAction( 'heartbeat.nonces-expired', 'vip-rtc/resume-after-login', () => {
+	resumeAfterLogin.forEach( resume => resume() );
+} );
 
 /**
  * Wire up cooperative, client-side enforcement of the per-room collaborator
@@ -469,6 +506,7 @@ export function createWebSocketConnection(
 				connect: async () => {},
 				wakeRetry: () => {},
 				cancelRetry: () => {},
+				resume: () => {},
 			};
 
 			// Set when this connection voluntarily yields its slot because the room
@@ -493,6 +531,14 @@ export function createWebSocketConnection(
 					...getRetryStatusFields(),
 				};
 				syncStatusEmitter.emit( syncStatus );
+			};
+			// Without retry metadata, Gutenberg leaves this error to the plugin's modal.
+			const handleAuthRetriesStopped = (): void => {
+				hasConnectionError = true;
+				syncStatusEmitter.emit( {
+					status: 'disconnected',
+					error: new WebSocketError( 'authentication-retries-stopped' ),
+				} );
 			};
 
 			const cleanupRoomClientLimit = setupRoomClientLimit( provider, roomName, exceeded => {
@@ -613,6 +659,7 @@ export function createWebSocketConnection(
 				disposed = true;
 				retryState.eligible = false;
 				connectController.cancelRetry();
+				resumeAfterLogin.delete( connectController.resume );
 				if ( typeof document !== 'undefined' ) {
 					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
@@ -635,11 +682,13 @@ export function createWebSocketConnection(
 				fetchToken,
 				waitBeforeRetry,
 				onTokenFetchFailure: handleTokenFetchFailure,
+				onAuthRetriesStopped: handleAuthRetriesStopped,
 				onFatalConnectError: error => {
 					logger.critical( 'Fatal WebSocket connection failure', { error } );
 					disposeProvider();
 				},
 			} );
+			resumeAfterLogin.add( connectController.resume );
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {

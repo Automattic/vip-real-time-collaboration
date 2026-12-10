@@ -1,3 +1,4 @@
+import { doAction } from '@wordpress/hooks';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
@@ -287,54 +288,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		} );
 	}
 
-	for ( const statusCode of [ 401, 403 ] ) {
-		it( `continues background retries after repeated token ${ statusCode } responses`, async () => {
-			const finishBackoffs: Array< () => void > = [];
-			let fetchCount = 0;
-			const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-				data: { status: statusCode },
-			} );
-			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
-				fetchToken: () => {
-					fetchCount += 1;
-					return Promise.reject( authorizationError );
-				},
-				waitBeforeRetry: () =>
-					new Promise( resolve => {
-						finishBackoffs.push( resolve );
-					} ),
-			} );
-
-			const context = await createProviderFromCreator( providerCreator, '123' );
-			const firstBackoff = finishBackoffs[ 0 ];
-			assert.ok( firstBackoff );
-			firstBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-			const secondBackoff = finishBackoffs[ 1 ];
-			assert.ok( secondBackoff );
-			secondBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-			const thirdBackoff = finishBackoffs[ 2 ];
-			assert.ok( thirdBackoff );
-			thirdBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-
-			const failure = lastStatus( context.statuses );
-			assert.strictEqual( failure.status, 'disconnected' );
-			assert.strictEqual( failure.error?.code, 'authentication-failed' );
-			assert.strictEqual( failure.backgroundRetriesFailed, true );
-			assert.strictEqual( failure.willAutoRetryInMs, 15000 );
-			assert.strictEqual( fetchCount, 4 );
-			assert.strictEqual( finishBackoffs.length, 4 );
-			destroyProvider( context );
-		} );
-	}
-
-	it( 'keeps retrying auth errors after earlier socket failures', async () => {
+	it( 'stops auth retries at the reveal attempt after earlier socket failures', async () => {
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
@@ -381,7 +335,87 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		const authFailure = lastStatus( context.statuses );
 		assert.strictEqual( authFailure.status, 'disconnected' );
 		assert.strictEqual( authFailure.error?.code, 'authentication-failed' );
-		assert.ok( finishBackoffs[ 2 ], 'the auth denial should still schedule a retry' );
+		const thirdBackoff = finishBackoffs[ 2 ];
+		assert.ok( thirdBackoff, 'a denial before the reveal attempt should still schedule a retry' );
+		thirdBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		assert.strictEqual( fetchCount, 4 );
+		const stopped = lastStatus( context.statuses );
+		assert.strictEqual( stopped.status, 'disconnected' );
+		assert.strictEqual( stopped.error?.code, 'authentication-retries-stopped' );
+		assert.ok( ! ( 'willAutoRetryInMs' in stopped ) );
+		assert.strictEqual(
+			finishBackoffs.length,
+			3,
+			'the stopping denial should not schedule a retry'
+		);
+		destroyProvider( context );
+	} );
+
+	it( 'tries once per login signal after an auth stop', async () => {
+		const finishBackoffs: Array< () => void > = [];
+		const pendingFetches: Array< {
+			resolve: ( token: string ) => void;
+			reject: ( error: Error ) => void;
+		} > = [];
+		const denial = Object.assign( new Error( 'Authorization failed' ), {
+			data: { status: 403 },
+		} );
+		let fetchCount = 0;
+		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+			fetchToken: () => {
+				fetchCount += 1;
+				return fetchCount <= 4
+					? Promise.reject( denial )
+					: new Promise( ( resolve, reject ) => {
+							pendingFetches.push( { resolve, reject } );
+					  } );
+			},
+			waitBeforeRetry: () =>
+				new Promise( resolve => {
+					finishBackoffs.push( resolve );
+				} ),
+		} );
+
+		const context = await createProviderFromCreator( providerCreator, '123' );
+		const firstBackoff = finishBackoffs[ 0 ];
+		assert.ok( firstBackoff );
+		firstBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+		const secondBackoff = finishBackoffs[ 1 ];
+		assert.ok( secondBackoff );
+		secondBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+		const thirdBackoff = finishBackoffs[ 2 ];
+		assert.ok( thirdBackoff );
+		thirdBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.strictEqual( fetchCount, 4 );
+
+		// A second signal while the resumed request is in flight does nothing.
+		doAction( 'heartbeat.nonces-expired' );
+		doAction( 'heartbeat.nonces-expired' );
+		assert.strictEqual( fetchCount, 5 );
+		pendingFetches[ 0 ]?.reject( denial );
+		await Promise.resolve();
+		await Promise.resolve();
+		const stoppedAgain = lastStatus( context.statuses );
+		assert.strictEqual( stoppedAgain.status, 'disconnected' );
+		assert.strictEqual( stoppedAgain.error?.code, 'authentication-retries-stopped' );
+		assert.strictEqual( finishBackoffs.length, 3, 'a denied resume should not schedule a retry' );
+
+		doAction( 'heartbeat.nonces-expired' );
+		assert.strictEqual( fetchCount, 6 );
+		pendingFetches[ 1 ]?.resolve( 'fresh-grant' );
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.ok( FakePhysicalWebSocket.instances[ 0 ], 'the resumed room should connect' );
 		destroyProvider( context );
 	} );
 
