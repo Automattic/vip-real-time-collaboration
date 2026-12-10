@@ -66,7 +66,7 @@ graph TB
 - **Provider registration** (`index.ts`): Replaces Gutenberg's default polling provider through the `sync.providers` filter
 - **WebSocket client** (`websocket-client.ts`): Creates authenticated Yjs providers and handles connection status, limits, and retry behavior
 - **Shared WebSocket adapter** (`shared-websocket.ts`): Multiplexes all collaboration rooms on a page over one physical WebSocket
-- **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors
+- **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors, and the stop after repeated authentication failures
 - **Cryptographic utilities** (`utilities/crypto.ts`): Generates client identifiers, with a fallback for non-secure local development
 - **Logging System** (`utilities/logger.ts`): Environment-based logging levels for performance monitoring and debugging
 
