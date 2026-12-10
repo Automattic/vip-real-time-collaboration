@@ -14,8 +14,7 @@ if ( ! $_tests_dir ) {
 
 // Check that tests are installed.
 if ( ! file_exists( "{$_tests_dir}/includes/functions.php" ) ) {
-	// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-	echo "Could not find {$_tests_dir}/includes/functions.php. Please run bin/install-wp-tests.sh." . PHP_EOL;
+	echo 'Could not find ' . htmlspecialchars( $_tests_dir, ENT_QUOTES, 'UTF-8' ) . '/includes/functions.php. Please run bin/install-wp-tests.sh.' . PHP_EOL;
 	exit( 1 );
 }
 
@@ -26,7 +25,10 @@ if ( false !== $_phpunit_polyfills_path ) {
 }
 
 // Give access to required functions/classes.
-/** @psalm-suppress UnresolvableInclude */
+/**
+ * @psalm-suppress UnresolvableInclude
+ * @psalm-suppress TaintedInclude Test directory comes from PHPUnit's environment configuration.
+ */
 require_once "{$_tests_dir}/includes/functions.php";
 require_once __DIR__ . '/../../vendor/yoast/wp-test-utils/src/WPIntegration/bootstrap-functions.php';
 
@@ -40,5 +42,8 @@ tests_add_filter( 'muplugins_loaded', function (): void {
 } );
 
 // Start up the WP testing environment.
-/** @psalm-suppress UnresolvableInclude */
+/**
+ * @psalm-suppress UnresolvableInclude
+ * @psalm-suppress TaintedInclude Test directory comes from PHPUnit's environment configuration.
+ */
 require "{$_tests_dir}/includes/bootstrap.php";
