@@ -21,10 +21,7 @@ const logger = new Logger( 'websocket-client' );
 /**
  * Fetch a fresh authentication token from the REST API.
  */
-export async function fetchAuthToken(
-	syncObjectType: string,
-	syncObjectId: string
-): Promise< string > {
+async function fetchAuthToken( syncObjectType: string, syncObjectId: string ): Promise< string > {
 	const data = await apiFetch< { token: string } >( {
 		path: '/vip-rtc/v1/websocket/auth',
 		method: 'POST',
@@ -55,7 +52,7 @@ export const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
  */
 const MIN_VISIBLE_RETRY_GAP_MS = 2000;
 
-export function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
+function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
 	return new Promise( resolve => {
 		const finish = (): void => {
 			clearTimeout( timerId );
@@ -88,8 +85,8 @@ interface ConnectOptions {
 	syncObjectId: string;
 	retryState: { attempts: number; eligible: boolean };
 	reconnectJitter: number;
-	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
+	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
+	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
 	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
 	onAuthRetriesStopped: () => void;
 	onFatalConnectError: ( error: unknown ) => void;
@@ -98,9 +95,19 @@ interface ConnectOptions {
 interface ConnectController {
 	connect: () => Promise< void >;
 	wakeRetry: () => void;
-	cancelRetry: () => void;
-	resume: () => void;
+	dispose: () => void;
 }
+
+/**
+ * The `resume` function of every room open on this page. After a new login,
+ * including one in another tab, the next Heartbeat tick fails its stale nonce
+ * and fires `heartbeat.nonces-expired`, so a room stopped on an auth denial
+ * tries once more.
+ */
+const resumeAfterLogin = new Set< () => void >();
+addAction( 'heartbeat.nonces-expired', 'vip-rtc/resume-after-login', () => {
+	resumeAfterLogin.forEach( resume => resume() );
+} );
 
 /**
  * Configure the websocket provider to use auth token for websocket connection.
@@ -113,8 +120,8 @@ export function createConnect( {
 	syncObjectId,
 	retryState,
 	reconnectJitter,
-	fetchToken,
-	waitBeforeRetry,
+	fetchToken = fetchAuthToken,
+	waitBeforeRetry = defaultWaitBeforeRetry,
 	onTokenFetchFailure,
 	onAuthRetriesStopped,
 	onFatalConnectError,
@@ -206,10 +213,6 @@ export function createConnect( {
 		}
 	};
 
-	const cancelRetry = (): void => {
-		retryAbort?.abort();
-	};
-
 	// Try once, without a backoff, after the room stopped on an auth denial.
 	// `attempts` stays past the threshold, so another denial stops it again.
 	const resume = (): void => {
@@ -219,17 +222,13 @@ export function createConnect( {
 		hasAttemptedConnect = false;
 		void connect().catch( () => {} );
 	};
+	resumeAfterLogin.add( resume );
 
-	return { connect, wakeRetry, cancelRetry, resume };
+	// Stop a pending retry wait, and stop trying again after a new login.
+	const dispose = (): void => {
+		retryAbort?.abort();
+		resumeAfterLogin.delete( resume );
+	};
+
+	return { connect, wakeRetry, dispose };
 }
-
-/**
- * The `resume` function of every room open on this page. After a new login,
- * including one in another tab, the next Heartbeat tick fails its stale nonce
- * and fires `heartbeat.nonces-expired`, so a room stopped on an auth denial
- * tries once more.
- */
-export const resumeAfterLogin = new Set< () => void >();
-addAction( 'heartbeat.nonces-expired', 'vip-rtc/resume-after-login', () => {
-	resumeAfterLogin.forEach( resume => resume() );
-} );

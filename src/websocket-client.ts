@@ -7,11 +7,8 @@ import { setupBackgroundAwarenessRenewal } from '@/background-awareness';
 import {
 	BACKGROUND_RETRIES_FAILED_THRESHOLD,
 	createConnect,
-	defaultWaitBeforeRetry,
-	fetchAuthToken,
 	getBackoffDelayInMs,
 	MAX_RECONNECT_JITTER,
-	resumeAfterLogin,
 } from '@/reconnect';
 import { setupRoomClientLimit } from '@/room-limit';
 import { setupRoomPresence } from '@/room-presence';
@@ -56,8 +53,6 @@ export function createWebSocketConnection(
 	serverUrl: string,
 	dependencies: WebSocketConnectionDependencies = {}
 ): ProviderCreator {
-	const fetchToken = dependencies.fetchToken ?? fetchAuthToken;
-	const waitBeforeRetry = dependencies.waitBeforeRetry ?? defaultWaitBeforeRetry;
 	// One jitter for every room on this page. See `MAX_RECONNECT_JITTER`.
 	const reconnectJitter = Math.random() * MAX_RECONNECT_JITTER;
 	const providerOptions: WebsocketProviderOptions = {
@@ -271,8 +266,7 @@ export function createWebSocketConnection(
 				}
 				disposed = true;
 				retryState.eligible = false;
-				connectController.cancelRetry();
-				resumeAfterLogin.delete( connectController.resume );
+				connectController.dispose();
 				if ( typeof document !== 'undefined' ) {
 					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
@@ -293,8 +287,8 @@ export function createWebSocketConnection(
 				syncObjectId: objectId ?? 'collection',
 				retryState,
 				reconnectJitter,
-				fetchToken,
-				waitBeforeRetry,
+				fetchToken: dependencies.fetchToken,
+				waitBeforeRetry: dependencies.waitBeforeRetry,
 				onTokenFetchFailure: handleTokenFetchFailure,
 				onAuthRetriesStopped: handleAuthRetriesStopped,
 				onFatalConnectError: error => {
@@ -302,7 +296,6 @@ export function createWebSocketConnection(
 					disposeProvider();
 				},
 			} );
-			resumeAfterLogin.add( connectController.resume );
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {
