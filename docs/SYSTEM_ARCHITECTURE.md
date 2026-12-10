@@ -56,7 +56,8 @@ graph TB
     A --> C[CollaborationLimitModal]
     B --> D[WebSocketClient]
     D --> E[y-websocket provider]
-    D --> F[JWT Authentication]
+    D --> R[Reconnect]
+    R --> F[JWT Authentication]
     D --> G[Shared WebSocket adapter]
     G --> H[Multiplexed transport]
 ```
@@ -64,7 +65,10 @@ graph TB
 #### Key Components
 
 - **Provider registration** (`index.ts`): Replaces Gutenberg's default polling provider through the `sync.providers` filter
-- **WebSocket client** (`websocket-client.ts`): Creates authenticated Yjs providers and handles connection status, limits, and retry behavior
+- **WebSocket client** (`websocket-client.ts`): Creates an authenticated Yjs provider for each room and reports its connection status
+- **Reconnect** (`reconnect.ts`): Fetches connection tokens and reconnects with exponential backoff, stopping after repeated authentication failures until the next login
+- **Room limit** (`room-limit.ts`): Enforces the per-room connection limit on the client
+- **Room presence** (`room-presence.ts`): Reports the connected post rooms on the WordPress heartbeat
 - **Shared WebSocket adapter** (`shared-websocket.ts`): Multiplexes all collaboration rooms on a page over one physical WebSocket
 - **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors, and the stop after repeated authentication failures
 - **Cryptographic utilities** (`utilities/crypto.ts`): Generates client identifiers, with a fallback for non-secure local development
