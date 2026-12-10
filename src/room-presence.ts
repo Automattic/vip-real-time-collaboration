@@ -12,8 +12,8 @@ const openRooms = new Map< number, WebsocketProvider >();
 
 // Report the connected rooms on every heartbeat.
 function addToHeartbeat( data: Record< string, unknown > ) {
-	const postIds = Array.from( openRooms, ( [ id, { wsconnected } ] ) => [ id, wsconnected ] )
-		.filter( ( [ _id, isConnected ] ) => isConnected )
+	const postIds = [ ...openRooms ]
+		.filter( ( [ _id, provider ] ) => provider.wsconnected )
 		.map( ( [ id ] ) => id );
 
 	// Add to heartbeat payload.

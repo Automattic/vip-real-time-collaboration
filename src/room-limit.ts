@@ -4,7 +4,6 @@ import {
 	isLimitEnforced,
 	isLocalClientWithinLimit,
 	readPresences,
-	type RoomLimitPresence,
 } from '@/utilities/room-client-limit';
 
 import type { WebsocketProvider } from 'y-websocket';
@@ -69,7 +68,7 @@ export function setupRoomClientLimit(
 			return;
 		}
 
-		const presences: RoomLimitPresence[] = readPresences( awareness.getStates() );
+		const presences = readPresences( awareness.getStates() );
 		const withinLimit = isLocalClientWithinLimit( presences, awareness.clientID, limit );
 
 		onChange( ! withinLimit );
