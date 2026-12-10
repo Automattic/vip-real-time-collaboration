@@ -32,11 +32,6 @@ import type {
 	ProviderEventMap,
 } from '@/types/sync';
 
-export interface WebSocketConnectionConfig {
-	options?: WebsocketProviderOptions;
-	serverUrl: string;
-}
-
 interface WebSocketConnectionDependencies {
 	PhysicalWebSocket?: typeof WebSocket;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
@@ -73,11 +68,6 @@ export function createWebSocketConnection(
 		connect: false,
 		// Every room on this page shares one physical WebSocket.
 		WebSocketPolyfill: createSharedWebSocketAdapter( serverUrl, dependencies.PhysicalWebSocket ),
-	};
-
-	const config: WebSocketConnectionConfig = {
-		serverUrl,
-		options: providerOptions,
 	};
 
 	return async function ( {
@@ -126,10 +116,10 @@ export function createWebSocketConnection(
 			 */
 			const roomName = `site-${ BLOG_ID ?? 1 }/${ objectType }-${ objectId ?? 'collection' }`;
 			const options = {
-				...config.options,
+				...providerOptions,
 				awareness,
 			};
-			const provider = new WebsocketProvider( config.serverUrl, roomName, ydoc, options );
+			const provider = new WebsocketProvider( serverUrl, roomName, ydoc, options );
 			const retryState = { attempts: 0, eligible: true };
 
 			// Set when this connection voluntarily yields its slot because the room
@@ -142,18 +132,19 @@ export function createWebSocketConnection(
 
 			// Create a typed event emitter for our custom sync-connection-status event.
 			const syncStatusEmitter = new SyncConnectionStatusEmitter();
+			// True while an error status is showing. Only `handleSync` clears it.
+			let hasConnectionError = false;
 			const getRetryStatusFields = () => ( {
 				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts, reconnectJitter ),
 				backgroundRetriesFailed: retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD,
 			} );
 			const handleTokenFetchFailure = ( errorCode: ConnectionError[ 'code' ] ): void => {
 				hasConnectionError = true;
-				const syncStatus = {
-					status: 'disconnected' as const,
+				syncStatusEmitter.emit( {
+					status: 'disconnected',
 					error: new WebSocketError( errorCode ),
 					...getRetryStatusFields(),
-				};
-				syncStatusEmitter.emit( syncStatus );
+				} );
 			};
 			// Without retry metadata, Gutenberg leaves this error to the plugin's modal.
 			const handleAuthRetriesStopped = (): void => {
@@ -172,7 +163,6 @@ export function createWebSocketConnection(
 			const cleanupBackgroundAwareness =
 				objectId !== null ? setupBackgroundAwarenessRenewal( provider ) : () => {};
 
-			let hasConnectionError = false;
 			let lastGraceAt: number | null = null;
 
 			const handleConnectionClose = ( event: CloseEvent | null ): void => {
