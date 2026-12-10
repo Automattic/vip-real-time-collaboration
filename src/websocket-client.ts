@@ -12,7 +12,6 @@ import {
 	getBackoffDelayInMs,
 	MAX_RECONNECT_JITTER,
 	resumeAfterLogin,
-	type ConnectController,
 } from '@/reconnect';
 import { setupRoomClientLimit } from '@/room-limit';
 import { setupRoomPresence } from '@/room-presence';
@@ -132,12 +131,6 @@ export function createWebSocketConnection(
 			};
 			const provider = new WebsocketProvider( config.serverUrl, roomName, ydoc, options );
 			const retryState = { attempts: 0, eligible: true };
-			let connectController: ConnectController = {
-				connect: async () => {},
-				wakeRetry: () => {},
-				cancelRetry: () => {},
-				resume: () => {},
-			};
 
 			// Set when this connection voluntarily yields its slot because the room
 			// is over its configured connection limit (see `setupRoomClientLimit`).
@@ -303,7 +296,8 @@ export function createWebSocketConnection(
 				provider.destroy();
 			};
 
-			connectController = createConnect( {
+			// The handlers above read `connectController` only after this line runs.
+			const connectController = createConnect( {
 				provider,
 				syncObjectType: objectType,
 				syncObjectId: objectId ?? 'collection',
