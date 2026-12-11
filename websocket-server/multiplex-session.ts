@@ -6,7 +6,7 @@ import {
 	verifyTokenGrantIgnoringExpiration,
 	type SyncTokenPayload,
 } from './auth';
-import { CONNECTION_TIMEOUT_CLOSE } from './config';
+import { CONNECTION_TIMEOUT_CLOSE, DOCUMENT_RESET_CLOSE_CODE } from './config';
 import {
 	getMessageType,
 	UNKNOWN_ROOM_LABELS,
@@ -31,6 +31,7 @@ import {
 	type RoomWorkCallback,
 	type RoomWorkResult,
 } from './room-backend';
+import { recordRoomJoin, recordRoomLeave, wasInRoomBeforeReset } from './room-visitors';
 
 const ROOM_REJECTED_CLOSE_CODE = 4004;
 const ROOM_INTERRUPTED_CLOSE_CODE = 4005;
@@ -333,10 +334,20 @@ export class MultiplexSession {
 			return false;
 		}
 
-		return this.addRoom( payload.room_name, onDone );
+		// This page load holds the document from before a reset of the room. It
+		// gets the same close as the tabs that were connected at the reset, so
+		// that it also asks the person to reload. See `room-visitors.ts`.
+		const clientId = effectiveClientId( payload );
+		if ( wasInRoomBeforeReset( room, clientId ) ) {
+			recordRoomConnectionClose( 'document_reset' );
+			this.sendRoomClosed( room, DOCUMENT_RESET_CLOSE_CODE );
+			return false;
+		}
+
+		return this.addRoom( payload.room_name, clientId, onDone );
 	}
 
-	private addRoom( room: string, onDone: RoomWorkCallback ): boolean {
+	private addRoom( room: string, clientId: string, onDone: RoomWorkCallback ): boolean {
 		const roomLabels = getRoomLabels( room );
 		const roomConnection = this.backend.createConnection( room, {
 			// The backend built the frame. A fan-out shares one frame between the sessions of a room.
@@ -348,24 +359,31 @@ export class MultiplexSession {
 			},
 			pause: this.pausePhysical,
 			resume: this.resumePhysical,
-			onClose: () => {
-				const closeReason = this.expectedRoomCloses.get( roomConnection ) ?? 'server_room_close';
+			onClose: roomCloseReason => {
+				const serverCloseReason: RoomConnectionCloseReason =
+					roomCloseReason === 'document_reset' ? 'document_reset' : 'server_room_close';
+				const closeReason = this.expectedRoomCloses.get( roomConnection ) ?? serverCloseReason;
 				this.expectedRoomCloses.delete( roomConnection );
 				if ( this.rooms.get( room ) === roomConnection ) {
 					this.rooms.delete( room );
 					this.closedRooms.add( room );
 					recordRoomClose();
 					recordRoomConnectionClose( closeReason );
-					if (
-						closeReason === 'server_room_close' &&
-						this.physical.readyState === WebSocket.OPEN
-					) {
+					recordRoomLeave( room, clientId, closeReason === 'document_reset' );
+					if ( this.physical.readyState !== WebSocket.OPEN ) {
+						return;
+					}
+					if ( closeReason === 'document_reset' ) {
+						// The client must not join again until its page is reloaded.
+						this.sendRoomClosed( room, DOCUMENT_RESET_CLOSE_CODE );
+					} else if ( closeReason === 'server_room_close' ) {
 						this.sendRoomClosed( room, ROOM_INTERRUPTED_CLOSE_CODE );
 					}
 				}
 			},
 		} );
 		this.rooms.set( room, roomConnection );
+		recordRoomJoin( room, clientId );
 		this.peakRoomCount = Math.max( this.peakRoomCount, this.rooms.size );
 		this.closedRooms.delete( room );
 

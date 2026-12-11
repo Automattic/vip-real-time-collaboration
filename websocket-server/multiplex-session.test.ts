@@ -1,14 +1,19 @@
 import { docs, setPersistence } from '@y/websocket-server/utils';
 import jwt from 'jsonwebtoken';
+import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, it } from 'node:test';
 import { register } from 'prom-client';
 import { WebSocket } from 'ws';
+import * as Y from 'yjs';
 
+import { clearDocumentResetState } from './document-reset';
 import { MultiplexSession } from './multiplex-session';
 import { NoopPersistenceProvider } from './noop-persistence-provider';
 import { decodeMessage, encodeMessage, type ProtocolMessage } from './protocol';
+import { setDocumentSizeLimits } from './room-backend';
+import { clearRoomVisitors } from './room-visitors';
 import { RoomWebSocket } from './room-websocket';
 
 import type { SyncTokenPayload } from './auth';
@@ -151,8 +156,34 @@ afterEach( async () => {
 		physical.close();
 	}
 	physicalSockets.clear();
+	clearRoomVisitors();
+	clearDocumentResetState();
 	await Promise.resolve();
 } );
+
+/** A document with many edits: far larger than its content. */
+function largeDocument(): Y.Doc {
+	const document = new Y.Doc();
+	document.transact( () => {
+		const content = new Y.Text( 'x'.repeat( 2000 ) );
+		document.getMap( 'document' ).set( 'content', content );
+		for ( let edit = 0; edit < 5000; edit += 1 ) {
+			const position = ( edit * 7919 ) % content.length;
+			content.insert( position, 'ab' );
+			content.delete( ( position + 3 ) % ( content.length - 2 ), 2 );
+		}
+	} );
+	return document;
+}
+
+/** The full state of a document as one y-websocket sync update, as a tab sends it when it joins. */
+function syncUpdate( document: Y.Doc ): Uint8Array {
+	const encoder = encoding.createEncoder();
+	encoding.writeVarUint( encoder, 0 );
+	encoding.writeVarUint( encoder, 2 );
+	encoding.writeVarUint8Array( encoder, Y.encodeStateAsUpdate( document ) );
+	return encoding.toUint8Array( encoder );
+}
 
 function decoded( physical: RecordingPhysicalSocket ): ProtocolMessage[] {
 	return physical.sent.map( message => decodeMessage( message as Uint8Array ) );
@@ -1082,6 +1113,152 @@ describe( 'MultiplexSession', () => {
 			roomCloseBaseline + 1
 		);
 		physical.close();
+	} );
+
+	it( 'reports a document reset as terminal for that room without harming another room', async () => {
+		setDocumentSizeLimits( { maxBytes: 64 * 1024, measureIntervalBytes: 8 * 1024 } );
+		clearDocumentResetState();
+		const { physical, session } = createSession();
+		const other = createSession( tokenPayload( { user_id: 43, wp_client_id: 'client-2' } ) );
+		session.start();
+		other.session.start();
+		subscribeBootstrapRoom( physical );
+		physical.receive( {
+			type: 'subscribe',
+			room: 'site-7/post-2',
+			grant: grant( { room_name: 'site-7/post-2' } ),
+		} );
+		other.physical.receive( {
+			type: 'subscribe',
+			room: 'site-7/post-2',
+			grant: grant( { room_name: 'site-7/post-2', user_id: 43, wp_client_id: 'client-2' } ),
+		} );
+		physical.sent.splice( 0 );
+		other.physical.sent.splice( 0 );
+		const resetCloseBaseline = await roomConnectionCloseMetric( 'document_reset' );
+		const retryCloseBaseline = await roomConnectionCloseMetric( 'server_room_close' );
+
+		physical.receive( {
+			type: 'data',
+			room: 'site-7/post-2',
+			payload: syncUpdate( largeDocument() ),
+		} );
+
+		// Each session gets the reset code as its last message for the room.
+		assert.deepStrictEqual( decoded( physical ).at( -1 ), {
+			type: 'room_closed',
+			room: 'site-7/post-2',
+			code: 4007,
+		} );
+		assert.deepStrictEqual( decoded( other.physical ).at( -1 ), {
+			type: 'room_closed',
+			room: 'site-7/post-2',
+			code: 4007,
+		} );
+		assert.strictEqual( physical.readyState, WebSocket.OPEN );
+		assert.strictEqual( other.physical.readyState, WebSocket.OPEN );
+		assert.strictEqual( docs.has( 'site-7/post-2' ), false );
+		assert.strictEqual( docs.get( 'site-7/post-1' )?.conns.size, 1 );
+		assert.strictEqual(
+			await roomConnectionCloseMetric( 'document_reset' ),
+			resetCloseBaseline + 2
+		);
+		assert.strictEqual(
+			await roomConnectionCloseMetric( 'server_room_close' ),
+			retryCloseBaseline
+		);
+
+		// Late data for the reset room is dropped and does not count as a bypass attempt.
+		const sentCount = physical.sent.length;
+		physical.receive( {
+			type: 'data',
+			room: 'site-7/post-2',
+			payload: Uint8Array.from( [ 1, 1, 0 ] ),
+		} );
+		assert.strictEqual( physical.sent.length, sentCount );
+		assert.strictEqual( physical.readyState, WebSocket.OPEN );
+
+		setDocumentSizeLimits( { maxBytes: 0 } );
+		physical.close();
+		other.physical.close();
+	} );
+
+	it( 'closes a page load from before a document reset when it joins again, and gives a new page load the clean document', async () => {
+		const room = 'site-7/post-2';
+		const subscribe = ( target: RecordingPhysicalSocket, clientId: string ): void => {
+			target.receive( {
+				type: 'subscribe',
+				room,
+				grant: grant( { room_name: room, wp_client_id: clientId } ),
+			} );
+		};
+		setDocumentSizeLimits( { maxBytes: 64 * 1024, measureIntervalBytes: 8 * 1024 } );
+		const { physical, session } = createSession();
+		session.start();
+		subscribeBootstrapRoom( physical );
+		subscribe( physical, 'client-1' );
+		// A tab that was in the room and lost its connection before the reset.
+		const asleep = createSession( tokenPayload( { wp_client_id: 'client-asleep' } ) );
+		asleep.session.start();
+		subscribe( asleep.physical, 'client-asleep' );
+		asleep.physical.close();
+
+		const large = largeDocument();
+		physical.receive( { type: 'data', room, payload: syncUpdate( large ) } );
+		assert.deepStrictEqual( decoded( physical ).at( -1 ), {
+			type: 'room_closed',
+			room,
+			code: 4007,
+		} );
+		const resetCloseBaseline = await roomConnectionCloseMetric( 'document_reset' );
+
+		// The tab that was connected at the reset joins again.
+		subscribe( physical, 'client-1' );
+		assert.deepStrictEqual( decoded( physical ).at( -1 ), {
+			type: 'room_closed',
+			room,
+			code: 4007,
+		} );
+
+		// The tab that was asleep connects again with its client ID.
+		const awake = createSession( tokenPayload( { wp_client_id: 'client-asleep' } ) );
+		awake.session.start();
+		subscribe( awake.physical, 'client-asleep' );
+		assert.deepStrictEqual( decoded( awake.physical ), [
+			{ type: 'room_closed', room, code: 4007 },
+		] );
+		assert.strictEqual( docs.has( room ), false );
+		assert.strictEqual(
+			await roomConnectionCloseMetric( 'document_reset' ),
+			resetCloseBaseline + 2
+		);
+		// The refusal is not an authorization failure, so the socket stays open.
+		subscribe( awake.physical, 'client-asleep' );
+		assert.strictEqual( awake.physical.readyState, WebSocket.OPEN );
+
+		// A reloaded tab has a new client ID. It joins and gets the clean document.
+		const reloaded = createSession( tokenPayload( { wp_client_id: 'client-reloaded' } ) );
+		reloaded.session.start();
+		subscribe( reloaded.physical, 'client-reloaded' );
+		assert.deepStrictEqual( decoded( reloaded.physical )[ 0 ], { type: 'subscribed', room } );
+		const serverDocument = docs.get( room );
+		assert.ok( serverDocument );
+		assert.deepStrictEqual(
+			serverDocument.getMap( 'document' ).toJSON(),
+			large.getMap( 'document' ).toJSON()
+		);
+		assert.ok(
+			Y.encodeStateAsUpdate( serverDocument ).byteLength * 10 <
+				Y.encodeStateAsUpdate( large ).byteLength
+		);
+
+		// The reloaded tab can leave and join again, because it has the clean document.
+		reloaded.physical.receive( { type: 'unsubscribe', room } );
+		subscribe( reloaded.physical, 'client-reloaded' );
+		assert.deepStrictEqual( decoded( reloaded.physical ).at( -1 )?.type, 'data' );
+		assert.strictEqual( docs.get( room )?.conns.size, 1 );
+
+		setDocumentSizeLimits( { maxBytes: 0 } );
 	} );
 
 	it( 'cleans every room immediately after a synchronous physical send failure', () => {
