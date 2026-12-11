@@ -4,7 +4,7 @@ import { messageAwareness, messageSync, type WebsocketProvider } from 'y-websock
 const RENEW_INTERVAL_MS = 7_000;
 
 /**
- * Keep a hidden tab's presence alive in shared entity rooms when browser timer
+ * Keep a hidden tab's presence alive in entity rooms when browser timer
  * throttling stalls y-protocols' 15s interval, by renewing on inbound room frames.
  */
 export function setupBackgroundAwarenessRenewal( provider: WebsocketProvider ): () => void {
@@ -24,7 +24,6 @@ export function setupBackgroundAwarenessRenewal( provider: WebsocketProvider ): 
 			! provider.wsconnected ||
 			typeof document === 'undefined' ||
 			document.visibilityState !== 'hidden' ||
-			awareness.getStates().size <= 1 ||
 			localState === null ||
 			Date.now() - lastLocalUpdateAt < RENEW_INTERVAL_MS
 		) {
