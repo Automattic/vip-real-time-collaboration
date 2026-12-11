@@ -512,7 +512,6 @@ export function createWebSocketConnection(
 				objectId !== null ? setupBackgroundAwarenessRenewal( provider ) : () => {};
 
 			let hasConnectionError = false;
-			let lastGraceAt: number | null = null;
 			let syncedAt: number | null = null;
 
 			const handleConnectionClose = ( event: CloseEvent | null ): void => {
@@ -596,22 +595,11 @@ export function createWebSocketConnection(
 			};
 			provider.on( 'sync', handleSync );
 
-			// When returning to the tab: grant a connected socket one 30s grace window
-			// (until a real message or reconnect updates wsLastMessageReceived), or
-			// wake a stalled retry wait.
+			// When returning to the tab, wake a stalled retry wait.
 			const handleVisibilityChange = (): void => {
-				if ( document.visibilityState !== 'visible' ) {
-					return;
+				if ( document.visibilityState === 'visible' ) {
+					connectController.wakeRetry();
 				}
-				if ( provider.wsconnected ) {
-					if ( provider.wsLastMessageReceived !== lastGraceAt ) {
-						const now = Date.now();
-						provider.wsLastMessageReceived = now;
-						lastGraceAt = now;
-					}
-					return;
-				}
-				connectController.wakeRetry();
 			};
 			if ( typeof document !== 'undefined' ) {
 				document.addEventListener( 'visibilitychange', handleVisibilityChange );

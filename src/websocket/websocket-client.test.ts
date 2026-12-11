@@ -24,7 +24,6 @@ interface ProviderContext {
 interface ProviderLifecycleObserver {
 	cleanup: () => void;
 	destroyCount: () => number;
-	providers: () => WebsocketProvider[];
 }
 
 class FakeDocument extends EventTarget {
@@ -123,7 +122,6 @@ function observeProviderLifecycle(): ProviderLifecycleObserver {
 
 	return {
 		destroyCount: () => destroyedProviders.size,
-		providers: () => [ ...providers ],
 		cleanup: () => {
 			for ( const provider of providers ) {
 				if ( ! destroyedProviders.has( provider ) ) {
@@ -825,45 +823,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			if ( context !== undefined ) {
 				destroyProvider( context );
 			}
-			fakeDoc.restore();
-			t.mock.timers.reset();
-		}
-	} );
-
-	it( 'refreshes wsLastMessageReceived once when a frozen connected tab becomes visible', async t => {
-		t.mock.timers.enable( { apis: [ 'setInterval', 'Date' ], now: Date.now() } );
-		const fakeDoc = installFakeDocument();
-		const lifecycle = observeProviderLifecycle();
-		let context: ProviderContext | undefined;
-		try {
-			context = await createProvider();
-			const physical = FakePhysicalWebSocket.instances[ 0 ];
-			const provider = lifecycle.providers()[ 0 ];
-			assert.ok( physical );
-			assert.ok( provider );
-			physical.emitOpen();
-			acknowledgeInitialRoom( physical );
-
-			// Simulate a tab frozen longer than y-websocket's 30s silence timeout.
-			provider.wsLastMessageReceived = Date.now() - 40_000;
-			fakeDoc.document.setVisibility( 'visible' );
-			const graceTimestamp = provider.wsLastMessageReceived;
-
-			// Advance past y-websocket's 3s watchdog interval; the socket must stay open.
-			t.mock.timers.tick( 3000 );
-			assert.strictEqual( FakePhysicalWebSocket.instances.length, 1 );
-			assert.deepStrictEqual( context.statuses, [ { status: 'connected' } ] );
-
-			// Repeated tab switches while the socket stays silent must not extend the grace window.
-			fakeDoc.document.setVisibility( 'hidden' );
-			t.mock.timers.tick( 10_000 );
-			fakeDoc.document.setVisibility( 'visible' );
-			assert.strictEqual( provider.wsLastMessageReceived, graceTimestamp );
-		} finally {
-			if ( context !== undefined ) {
-				destroyProvider( context );
-			}
-			lifecycle.cleanup();
 			fakeDoc.restore();
 			t.mock.timers.reset();
 		}
