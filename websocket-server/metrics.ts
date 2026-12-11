@@ -16,6 +16,7 @@ import {
 import { monitorServerErrors } from './error-logging';
 import { getRawDataSizeBytes, getRequestPathname } from './utils';
 
+import type { DocumentSizeEvent } from './document-reset';
 import type { ProtocolMessage } from './protocol';
 import type { RawData, WebSocketServer } from 'ws';
 
@@ -128,6 +129,39 @@ const syncReplyBytesHistogram = new Histogram( {
 	help: 'Size of each sync step 2 reply to a client, by room kind. A client with no document state receives the full document.',
 	labelNames: [ 'room_kind', 'is_collection' ],
 	buckets: exponentialBuckets( 1024, 4, 8 ), // 1 KiB to 16 MiB
+} );
+
+const documentBytesHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_document_bytes`,
+	help: 'Size of a full document at each measurement, by room kind. The server measures a document each time it has applied about 256 KiB of updates to it.',
+	labelNames: [ 'room_kind' ],
+	buckets: exponentialBuckets( 16 * 1024, 2, 11 ), // 16 KiB to 16 MiB
+} );
+
+const documentSizeRatioHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_document_size_ratio`,
+	help: 'Size of a full document divided by the size of its clean copy, by room kind. The server makes a clean copy only when a document is over the size limit. A ratio near 1 means that a reset cannot make the document smaller.',
+	labelNames: [ 'room_kind' ],
+	buckets: [ 1.5, 2, 3, 5, 10, 25, 50, 100, 250, 1000 ],
+} );
+
+const documentResetsCounter = new Counter( {
+	name: `${ METRICS_NAMESPACE }_document_resets_total`,
+	help: 'Total number of documents that the server reset because they were too large',
+	labelNames: [ 'room_kind' ],
+} );
+
+const documentResetBytesHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_document_reset_bytes`,
+	help: 'Size of a full document at the time the server reset it, by room kind',
+	labelNames: [ 'room_kind' ],
+	buckets: exponentialBuckets( 256 * 1024, 2, 8 ), // 256 KiB to 32 MiB
+} );
+
+const documentResetConnectionsHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_document_reset_connections`,
+	help: 'Number of room connections that one document reset closed. Each one is a tab that must reload.',
+	buckets: [ 1, 2, 3, 5, 10, 20, 50, 100 ],
 } );
 
 /**
@@ -248,6 +282,39 @@ export function recordSyncReplyBytes( roomLabels: RoomLabels, bytes: number ): v
 	syncReplyBytesHistogram.observe( { ...roomLabels }, bytes );
 }
 
+/**
+ * Record one measurement of a document. A reset is also logged with its room,
+ * because a metric cannot name the room.
+ */
+export function recordDocumentSize( event: DocumentSizeEvent ): void {
+	const { room_kind: roomKind } = getRoomLabels( event.room );
+	documentBytesHistogram.observe( { room_kind: roomKind }, event.bytes );
+	if ( event.cleanBytes !== null && event.cleanBytes > 0 ) {
+		documentSizeRatioHistogram.observe( { room_kind: roomKind }, event.bytes / event.cleanBytes );
+	}
+	if ( ! event.reset ) {
+		return;
+	}
+
+	documentResetsCounter.inc( { room_kind: roomKind } );
+	documentResetBytesHistogram.observe( { room_kind: roomKind }, event.bytes );
+	documentResetConnectionsHistogram.observe( event.connections );
+	// eslint-disable-next-line no-console
+	console.warn(
+		JSON.stringify( {
+			timestamp: new Date().toISOString(),
+			level: 'warn',
+			service: 'vip-rtc-websocket-server',
+			event: 'document_reset',
+			pid: process.pid,
+			room: event.room,
+			bytes: event.bytes,
+			clean_bytes: event.cleanBytes,
+			connections: event.connections,
+		} )
+	);
+}
+
 export function recordRoomOpen(): void {
 	activeRoomConnectionsGauge.inc();
 }
@@ -261,6 +328,7 @@ export type RoomConnectionCloseReason =
 	| 'grant_expired' // A valid matching grant expired before adapter creation.
 	| 'client_unsubscribe' // A known active room received a client unsubscribe.
 	| 'server_room_close' // An active adapter closed outside client or physical cleanup.
+	| 'document_reset' // The server reset a document that was too large.
 	| 'physical_connection_close'; // Physical cleanup closed an active room adapter.
 
 export function recordRoomConnectionClose( reason: RoomConnectionCloseReason ): void {

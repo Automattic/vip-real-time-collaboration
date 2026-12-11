@@ -1,6 +1,19 @@
-import { docs, setupWSConnection } from '@y/websocket-server/utils';
+import { docs, getYDoc, setupWSConnection } from '@y/websocket-server/utils';
 
 import { isCollectionRoom, setupCollectionConnection } from './collection-room';
+import {
+	DOCUMENT_MEASURE_INTERVAL_BYTES,
+	DOCUMENT_RESET_COOLDOWN,
+	DOCUMENT_RESET_HOLD_TIME,
+	DOCUMENT_RESET_MIN_RATIO,
+	MAX_DOCUMENT_BYTES,
+} from './config';
+import {
+	applyHeldDocument,
+	watchDocumentSize,
+	type DocumentSizeEvent,
+	type DocumentSizeLimits,
+} from './document-reset';
 import { encodeMessage } from './protocol';
 import { RoomWebSocket } from './room-websocket';
 
@@ -23,11 +36,17 @@ export interface RoomFrame {
 	syncReplyBytes?: number;
 }
 
+/** Why the room closed a connection. Without a reason, the client can join the room again. */
+export type RoomCloseReason = 'document_reset';
+
 export interface RoomConnectionHandlers {
 	/** Send one frame to the client. */
 	send: ( frame: RoomFrame, callback?: ( error?: Error ) => void ) => void;
-	/** The connection closed, either through `close()` or because the room closed it. */
-	onClose: () => void;
+	/**
+	 * The connection closed, either through `close()` or because the room closed it.
+	 * `reason` is set when the server reset the document of the room.
+	 */
+	onClose: ( reason?: RoomCloseReason ) => void;
 	/**
 	 * Stop and restart reading from the client. A backend that falls behind
 	 * calls `pause`, and it calls `resume` one time for each `pause`.
@@ -83,13 +102,100 @@ function encodeFrame( room: string, payload: Uint8Array ): RoomFrame {
 	return frame;
 }
 
+let documentSizeLimits: DocumentSizeLimits = {
+	maxBytes: MAX_DOCUMENT_BYTES,
+	minRatio: DOCUMENT_RESET_MIN_RATIO,
+	cooldown: DOCUMENT_RESET_COOLDOWN,
+	measureIntervalBytes: DOCUMENT_MEASURE_INTERVAL_BYTES,
+	holdTime: DOCUMENT_RESET_HOLD_TIME,
+};
+let documentSizeListener: ( ( event: DocumentSizeEvent ) => void ) | undefined;
+
+/** Change the limits for documents that the local backend creates after this call. */
+export function setDocumentSizeLimits( limits: Partial< DocumentSizeLimits > ): void {
+	documentSizeLimits = { ...documentSizeLimits, ...limits };
+}
+
+/**
+ * Set the function that gets each document measurement. The main thread
+ * records metrics. A room worker sends the measurement to the main thread.
+ */
+export function setDocumentSizeListener(
+	listener: ( ( event: DocumentSizeEvent ) => void ) | undefined
+): void {
+	documentSizeListener = listener;
+}
+
+type SharedDoc = NonNullable< ReturnType< typeof docs.get > >;
+
+const watchedDocs = new WeakSet< SharedDoc >();
+const resetSockets = new WeakSet< object >();
+
+/**
+ * Close each connection of a room with the reset reason and destroy the
+ * document. `document-reset.ts` already holds the clean document. The first
+ * client that joins the room again gets it. See `openDocument`.
+ */
+function resetDocument( room: string, doc: SharedDoc ): void {
+	const sockets = Array.from( doc.conns.keys() ) as Array< { close: () => void } >;
+	for ( const socket of sockets ) {
+		resetSockets.add( socket );
+	}
+	for ( const socket of sockets ) {
+		socket.close();
+	}
+	// y-websocket-server removes a document when its last connection closes, but
+	// only when a persistence provider is set. Do not depend on that.
+	if ( docs.get( room ) === doc ) {
+		docs.delete( room );
+	}
+	doc.destroy();
+}
+
+/**
+ * Create the document of a room before its first client joins, and give it
+ * the clean document that the server holds after a reset. The client then
+ * syncs with the clean document, and it sends only what that document lacks.
+ */
+function openDocument( room: string ): void {
+	if ( ! docs.has( room ) ) {
+		applyHeldDocument( room, getYDoc( room ) );
+	}
+}
+
+function watchDocument( room: string ): void {
+	const doc = docs.get( room );
+	if ( ! doc || watchedDocs.has( doc ) ) {
+		return;
+	}
+	watchedDocs.add( doc );
+	watchDocumentSize(
+		doc,
+		room,
+		documentSizeLimits,
+		() => doc.conns.size,
+		event => {
+			documentSizeListener?.( event );
+			if ( event.reset ) {
+				resetDocument( room, doc );
+			}
+		}
+	);
+}
+
 /** Holds each room in the calling thread. */
 export const localRoomBackend: RoomBackend = {
 	createConnection( room, { send, onClose } ) {
 		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
 			send( encodeFrame( room, payload ), callback );
 		} );
-		roomSocket.once( 'close', onClose );
+		roomSocket.once( 'close', () => {
+			if ( resetSockets.has( roomSocket ) ) {
+				onClose( 'document_reset' );
+			} else {
+				onClose();
+			}
+		} );
 
 		const measure = ( work: () => void, onDone?: RoomWorkCallback ): void => {
 			const connectionsBefore = roomConnectionCount( room );
@@ -109,10 +215,12 @@ export const localRoomBackend: RoomBackend = {
 						setupCollectionConnection( roomSocket, room );
 						return;
 					}
+					openDocument( room );
 					// `setupWSConnection` reads the request only when no document name is given.
 					setupWSConnection( roomSocket as unknown as WebSocket, {} as IncomingMessage, {
 						docName: room,
 					} );
+					watchDocument( room );
 				}, onDone ),
 			receive: ( payload, onDone ) =>
 				measure( () => {

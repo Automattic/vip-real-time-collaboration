@@ -12,6 +12,11 @@ function parseIntFromEnv( envValue: string | undefined, defaultValue: number ): 
 	return Number.isNaN( parsed ) ? defaultValue : parsed;
 }
 
+function parseFloatFromEnv( envValue: string | undefined, defaultValue: number ): number {
+	const parsed = parseFloat( envValue || '' );
+	return Number.isNaN( parsed ) ? defaultValue : parsed;
+}
+
 export const JWT_SECRET = process.env.VIP_RTC_WS_AUTH_SECRET ?? '';
 export const MAX_CONNECTIONS = parseIntFromEnv(
 	process.env.VIP_RTC_WS_MAX_CONNECTIONS,
@@ -54,6 +59,38 @@ export const ROOM_WORKER_MAX_HEAP_MB = parseIntFromEnv(
 export const ROOM_WORKER_MAX_PENDING_BYTES =
 	parseIntFromEnv( process.env.VIP_RTC_WS_ROOM_WORKER_MAX_PENDING_MB, 32 ) * 1024 * 1024;
 
+// A document above this size in MB is reset when a reset can make it smaller.
+// The size is that of the full document as a client receives it when it joins.
+// With 0, the server measures documents but resets none. See `document-reset.ts`.
+// A fraction is valid, so that a test environment can use a small limit.
+export const MAX_DOCUMENT_BYTES = Math.round(
+	Math.max( 0, parseFloatFromEnv( process.env.VIP_RTC_WS_MAX_DOCUMENT_MB, 0 ) ) * 1024 * 1024
+);
+
+// A reset removes the edit history of a document and keeps its content. A
+// document is reset only when it is at least this many times the size of its
+// clean copy, so that a post with much content is not reset for no gain.
+export const DOCUMENT_RESET_MIN_RATIO = 2;
+
+// After the server checks a large document, it does not check the same room
+// again for this long. A check makes a clean copy of the document, which is
+// slow. The pause also lets people work between two resets of one room.
+export const DOCUMENT_RESET_COOLDOWN =
+	parseIntFromEnv( process.env.VIP_RTC_WS_DOCUMENT_RESET_COOLDOWN_SECONDS, 600 ) * 1000;
+
+// After a reset, the server keeps the clean document in memory for this long,
+// until the first tab joins the room again. After that time, a tab that
+// reloads starts from the last saved version of the post.
+export const DOCUMENT_RESET_HOLD_TIME =
+	parseIntFromEnv( process.env.VIP_RTC_WS_DOCUMENT_RESET_HOLD_SECONDS, 1800 ) * 1000;
+
+// The server measures a document each time it has applied this many bytes of
+// updates to it. A measurement encodes the full document, so it must be rare.
+// With a limit below 1 MB, the interval is a quarter of the limit, so that a
+// document cannot grow far past a small limit before it is measured.
+export const DOCUMENT_MEASURE_INTERVAL_BYTES =
+	MAX_DOCUMENT_BYTES > 0 ? Math.min( 256 * 1024, Math.ceil( MAX_DOCUMENT_BYTES / 4 ) ) : 256 * 1024;
+
 // Time that open connections get to close after a shutdown signal.
 export const SHUTDOWN_TIMEOUT =
 	parseIntFromEnv( process.env.VIP_RTC_WS_SHUTDOWN_TIMEOUT_SECONDS, 5 ) * 1000;
@@ -63,10 +100,16 @@ export const CONNECTION_TIMEOUT_CLOSE = {
 	reason: 'Connection timed out. Reconnect.',
 } as const;
 
+// Sent in `room_closed` when the server resets the document of a room. The
+// client must not join the room again until the page is reloaded.
+export const DOCUMENT_RESET_CLOSE_CODE = 4007;
+
 export const WEBSOCKET_CLOSE_CODES: Map< number, string > = new Map( [
 	[ CONNECTION_TIMEOUT_CLOSE.code, CONNECTION_TIMEOUT_CLOSE.reason ],
 	[ 4002, 'Server connection limit reached. Please try again later.' ],
 	[ 4003, 'Collaborator limit reached for this environment. Please try again later.' ],
 	[ 4004, 'Room subscription rejected.' ],
 	[ 4005, 'Room connection interrupted. Reconnect.' ],
+	// 4006 is used by the client when it rejects a multiplex message.
+	[ DOCUMENT_RESET_CLOSE_CODE, 'Document was reset. Reload the page.' ],
 ] );

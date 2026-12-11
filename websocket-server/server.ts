@@ -15,11 +15,13 @@ import {
 	recordConnectionClose,
 	recordConnectionFailure,
 	recordConnectionOpen,
+	recordDocumentSize,
 	recordMessage,
 } from './metrics';
 import { MultiplexSession } from './multiplex-session';
 import { NoopPersistenceProvider } from './noop-persistence-provider';
 import { MULTIPLEX_SUBPROTOCOL } from './protocol';
+import { setDocumentSizeListener } from './room-backend';
 import './types';
 import { getRequestPathname } from './utils';
 
@@ -80,6 +82,11 @@ export function createRtcServer( options: RtcServerOptions ): RtcServer {
 
 	monitorServerErrors( server, 'http' );
 	setPersistence( new NoopPersistenceProvider() );
+	// Without a room backend, this thread holds the rooms and measures their
+	// documents. A worker backend records the measurements of its workers itself.
+	if ( ! options.roomBackend ) {
+		setDocumentSizeListener( recordDocumentSize );
+	}
 
 	server.on( 'upgrade', ( request: IncomingMessage, socket: Duplex, head: Buffer ): void => {
 		const protocols = requestedProtocols( request );
