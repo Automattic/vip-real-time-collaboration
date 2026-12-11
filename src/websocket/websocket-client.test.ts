@@ -728,7 +728,8 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		}
 	} );
 
-	it( 'resets retry attempts when a reconnected room syncs', async () => {
+	it( 'resets retry attempts only after a reconnected room stays synced', async t => {
+		t.mock.timers.enable( { apis: [ 'Date' ], now: Date.now() } );
 		const context = await createProvider();
 
 		// Disconnect twice without syncing so backoff escalates from 2s to 4s.
@@ -751,18 +752,32 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		await Promise.resolve();
 		await Promise.resolve();
 
-		// Once the room syncs, backoff attempts reset back to the 2s base delay.
+		// A room closed right after its sync keeps backing off.
 		const third = FakePhysicalWebSocket.instances[ 2 ];
 		assert.ok( third );
 		third.emitOpen();
 		acknowledgeInitialRoom( third );
 		emitServerSyncStep2( third, context.doc );
 		third.emitClose( 1011 );
+		const statusAfterQuickClose = lastStatus( context.statuses );
+		assert.strictEqual( statusAfterQuickClose.status, 'disconnected' );
+		assert.strictEqual( statusAfterQuickClose.willAutoRetryInMs, 8000 );
+		await Promise.resolve();
+		await Promise.resolve();
 
-		const statusAfterSync = lastStatus( context.statuses );
-		assert.strictEqual( statusAfterSync.status, 'disconnected' );
-		assert.strictEqual( statusAfterSync.willAutoRetryInMs, 2000 );
-		assert.strictEqual( statusAfterSync.backgroundRetriesFailed, false );
+		// A room that stays synced for 2s resets backoff to the 2s base delay.
+		const fourth = FakePhysicalWebSocket.instances[ 3 ];
+		assert.ok( fourth );
+		fourth.emitOpen();
+		acknowledgeInitialRoom( fourth );
+		emitServerSyncStep2( fourth, context.doc );
+		t.mock.timers.tick( 2000 );
+		fourth.emitClose( 1011 );
+
+		const statusAfterStableSync = lastStatus( context.statuses );
+		assert.strictEqual( statusAfterStableSync.status, 'disconnected' );
+		assert.strictEqual( statusAfterStableSync.willAutoRetryInMs, 2000 );
+		assert.strictEqual( statusAfterStableSync.backgroundRetriesFailed, false );
 	} );
 
 	it( 'wakes a pending retry on visibilitychange after the minimum retry gap', async t => {

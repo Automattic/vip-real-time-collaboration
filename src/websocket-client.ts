@@ -90,6 +90,14 @@ async function fetchAuthToken( syncObjectType: string, syncObjectId: string ): P
 const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
 
 /**
+ * A room close resets backoff attempts only when the room stayed synced at
+ * least this long, so a room closed right after each sync keeps backing off.
+ * The close handler compares wall-clock times, because background tabs
+ * throttle timers.
+ */
+const CONNECTION_STABLE_RESET_DELAY_MS = 2000;
+
+/**
  * Minimum elapsed retry wait before returning to the tab can wake it early.
  * Matches the 2s base backoff so rapid tab-switching cannot bypass backoff.
  */
@@ -505,6 +513,7 @@ export function createWebSocketConnection(
 
 			let hasConnectionError = false;
 			let lastGraceAt: number | null = null;
+			let syncedAt: number | null = null;
 
 			const handleConnectionClose = ( event: CloseEvent | null ): void => {
 				const closeCode = event?.code;
@@ -512,6 +521,10 @@ export function createWebSocketConnection(
 				const closePolicy = getWebSocketClosePolicy( closeScope, closeCode, roomLimitExceeded );
 				hasConnectionError = true;
 				lastGraceAt = null;
+				if ( syncedAt !== null && Date.now() - syncedAt >= CONNECTION_STABLE_RESET_DELAY_MS ) {
+					retryState.attempts = 1;
+				}
+				syncedAt = null;
 				const shouldRetry = closePolicy.shouldRetry;
 				if ( closeScope === 'room' ) {
 					const details = {
@@ -570,13 +583,13 @@ export function createWebSocketConnection(
 			provider.on( 'status', handleStatus );
 
 			// 'sync' is the first event that proves the server accepted this client
-			// into the room. Reset backoff attempts, clear any retained error, and
-			// emit a single 'connected'.
+			// into the room. Record the sync time for the backoff reset, clear any
+			// retained error, and emit a single 'connected'.
 			const handleSync = ( synced: boolean ): void => {
 				if ( ! synced ) {
 					return;
 				}
-				retryState.attempts = 1;
+				syncedAt = Date.now();
 				if ( hasConnectionError ) {
 					hasConnectionError = false;
 					syncStatusEmitter.emit( { status: 'connected' } );
