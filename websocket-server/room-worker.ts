@@ -5,15 +5,19 @@
  */
 
 import { setPersistence } from '@y/websocket-server/utils';
-import { parentPort } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
 
 import { NoopPersistenceProvider } from './noop-persistence-provider';
 import {
 	localRoomBackend,
+	setDocumentSizeLimits,
+	setDocumentSizeListener,
 	type RoomConnection,
 	type RoomFrame,
 	type RoomWorkResult,
 } from './room-backend';
+
+import type { DocumentSizeEvent, DocumentSizeLimits } from './document-reset';
 
 /** `id` names one room connection. The main thread chooses it in the `open` request. */
 export type RoomWorkerRequest =
@@ -30,6 +34,16 @@ export interface RoomWorkerReply {
 	sends: Array< [ id: number, frame: RoomFrame ] >;
 	/** Connections that the room closed without a `close` request. */
 	closed: number[];
+	/** Connections that the room closed because it reset its document. */
+	resetClosed?: number[];
+	/** Document measurements, for the metrics of the main thread. */
+	documentSizes?: DocumentSizeEvent[];
+}
+
+/** Options that the main thread gives to the worker. */
+export interface RoomWorkerData {
+	/** Replaces the limits from the environment. Tests use this. */
+	documentSizeLimits?: Partial< DocumentSizeLimits >;
 }
 
 if ( ! parentPort ) {
@@ -39,9 +53,16 @@ const port = parentPort;
 
 setPersistence( new NoopPersistenceProvider() );
 
+const { documentSizeLimits } = ( workerData ?? {} ) as RoomWorkerData;
+if ( documentSizeLimits ) {
+	setDocumentSizeLimits( documentSizeLimits );
+}
+
 const connections = new Map< number, RoomConnection >();
 let sends: RoomWorkerReply[ 'sends' ] = [];
 let closed: number[] = [];
+let resetClosed: number[] = [];
+let documentSizes: DocumentSizeEvent[] = [];
 let handlingRequest = false;
 let flushScheduled = false;
 
@@ -49,12 +70,26 @@ let flushScheduled = false;
 // `postMessage` call copies an object that appears many times only once, so
 // each reply carries all output of its request.
 function flush( done?: RoomWorkResult ): void {
-	if ( ! done && sends.length === 0 && closed.length === 0 ) {
+	if (
+		! done &&
+		sends.length === 0 &&
+		closed.length === 0 &&
+		resetClosed.length === 0 &&
+		documentSizes.length === 0
+	) {
 		return;
 	}
 	const reply: RoomWorkerReply = { done, sends, closed };
+	if ( resetClosed.length > 0 ) {
+		reply.resetClosed = resetClosed;
+	}
+	if ( documentSizes.length > 0 ) {
+		reply.documentSizes = documentSizes;
+	}
 	sends = [];
 	closed = [];
+	resetClosed = [];
+	documentSizes = [];
 	port.postMessage( reply );
 }
 
@@ -70,6 +105,12 @@ function scheduleFlush(): void {
 	} );
 }
 
+// Only the main thread records metrics, so send each measurement to it.
+setDocumentSizeListener( event => {
+	documentSizes.push( event );
+	scheduleFlush();
+} );
+
 function open( id: number, room: string, onDone: ( result: RoomWorkResult ) => void ): void {
 	const connection = localRoomBackend.createConnection( room, {
 		send: ( frame, callback ) => {
@@ -78,9 +119,13 @@ function open( id: number, room: string, onDone: ( result: RoomWorkResult ) => v
 			// The main thread closes the connection when a send to the client fails.
 			callback?.();
 		},
-		onClose: () => {
+		onClose: reason => {
 			if ( connections.delete( id ) ) {
-				closed.push( id );
+				if ( reason === 'document_reset' ) {
+					resetClosed.push( id );
+				} else {
+					closed.push( id );
+				}
 				scheduleFlush();
 			}
 		},

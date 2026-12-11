@@ -28,14 +28,17 @@ import {
 	ROOM_WORKER_STALL_TIMEOUT,
 } from './config';
 import { logServerError } from './error-logging';
+import { recordDocumentSize } from './metrics';
 
+import type { DocumentSizeLimits } from './document-reset';
 import type {
 	RoomBackend,
+	RoomCloseReason,
 	RoomConnection,
 	RoomConnectionHandlers,
 	RoomWorkCallback,
 } from './room-backend';
-import type { RoomWorkerReply, RoomWorkerRequest } from './room-worker';
+import type { RoomWorkerData, RoomWorkerReply, RoomWorkerRequest } from './room-worker';
 
 export interface WorkerRoomBackendOptions {
 	/** Milliseconds without a reply, with requests pending, after which a worker is replaced. */
@@ -48,6 +51,8 @@ export interface WorkerRoomBackendOptions {
 	restartWindow?: number;
 	/** The worker entry point. Tests use this to load a worker that can fail. */
 	workerPath?: string;
+	/** Replaces the document size limits from the environment. Tests use this. */
+	documentSizeLimits?: Partial< DocumentSizeLimits >;
 }
 
 export interface WorkerRoomBackend extends RoomBackend {
@@ -68,7 +73,7 @@ interface PendingRequest {
 interface WorkerConnection {
 	handlers: RoomConnectionHandlers;
 	/** Report the close to the session one time. */
-	finish: () => void;
+	finish: ( reason?: RoomCloseReason ) => void;
 	paused: boolean;
 }
 
@@ -205,10 +210,10 @@ class RoomWorker {
 		this.nextConnectionId += 1;
 
 		let finished = false;
-		const finish = (): void => {
+		const finish = ( reason?: RoomCloseReason ): void => {
 			if ( ! finished ) {
 				finished = true;
-				handlers.onClose();
+				handlers.onClose( reason );
 			}
 		};
 
@@ -258,11 +263,12 @@ class RoomWorker {
 	}
 
 	private startThread(): Worker {
-		const { maxHeapMb, workerPath } = this.options;
-		const thread = new Worker(
-			workerPath,
-			maxHeapMb > 0 ? { resourceLimits: { maxOldGenerationSizeMb: maxHeapMb } } : {}
-		);
+		const { documentSizeLimits, maxHeapMb, workerPath } = this.options;
+		const workerData: RoomWorkerData = { documentSizeLimits };
+		const thread = new Worker( workerPath, {
+			workerData,
+			...( maxHeapMb > 0 ? { resourceLimits: { maxOldGenerationSizeMb: maxHeapMb } } : {} ),
+		} );
 		let failure: unknown;
 		// A replaced thread can still emit events. Only the current thread counts.
 		thread.on( 'message', ( reply: RoomWorkerReply ) => {
@@ -366,6 +372,12 @@ class RoomWorker {
 		for ( const id of reply.closed ) {
 			this.remove( id )?.finish();
 		}
+		for ( const id of reply.resetClosed ?? [] ) {
+			this.remove( id )?.finish( 'document_reset' );
+		}
+		for ( const event of reply.documentSizes ?? [] ) {
+			recordDocumentSize( event );
+		}
 		if ( ! reply.done ) {
 			return;
 		}
@@ -401,6 +413,7 @@ export function createWorkerRoomBackend(
 		restartWindow = ROOM_WORKER_RESTART_WINDOW,
 		// The extension is `.ts` under tsx and `.js` in the compiled output.
 		workerPath = join( __dirname, `room-worker${ extname( __filename ) }` ),
+		documentSizeLimits = {},
 	}: WorkerRoomBackendOptions = {}
 ): WorkerRoomBackend {
 	// REQUIRED OPERATOR WORK: wpvip-operator must not set --max-old-space-size in
@@ -416,7 +429,14 @@ export function createWorkerRoomBackend(
 			'--max-old-space-size is set, so the heap limit of the room workers is not applied. Remove the flag from NODE_OPTIONS.'
 		);
 	}
-	const options = { stallTimeout, maxHeapMb, maxPendingBytes, restartWindow, workerPath };
+	const options = {
+		stallTimeout,
+		maxHeapMb,
+		maxPendingBytes,
+		restartWindow,
+		workerPath,
+		documentSizeLimits,
+	};
 	const workers = Array.from(
 		{ length: workerCount },
 		( _unused, index ) => new RoomWorker( index, options )

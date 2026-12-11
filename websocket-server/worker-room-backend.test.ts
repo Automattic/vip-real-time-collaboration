@@ -103,6 +103,24 @@ class TestClient {
 		return document;
 	}
 
+	/** Subscribe with the document that `documents` already holds for the room. */
+	public subscribeExisting( room: string ): void {
+		const document = this.documents.get( room );
+		assert.ok( document );
+		document.on( 'update', ( update: Uint8Array, origin: unknown ) => {
+			if ( origin !== this ) {
+				this.sendSync( room, SYNC_UPDATE, update );
+			}
+		} );
+		this.socket.send(
+			encodeMessage( {
+				type: 'subscribe',
+				room,
+				grant: grant( room, this.clientId, this.userId ),
+			} )
+		);
+	}
+
 	public unsubscribe( room: string ): void {
 		this.socket.send( encodeMessage( { type: 'unsubscribe', room } ) );
 	}
@@ -357,6 +375,236 @@ const OUT_OF_MEMORY_SCRIPT = `
 function peakRssMb( stdout: string ): number {
 	return Number( /peak_rss_mb=(\d+)/.exec( stdout )?.[ 1 ] );
 }
+
+describe( 'document reset with workers', () => {
+	const LIMIT_BYTES = 64 * 1024;
+	const RESET_CODE = 4007;
+	let backend: WorkerRoomBackend;
+	let rtcServer: RtcServer;
+	let baseUrl: string;
+	let logLines: string[];
+	const testClients: TestClient[] = [];
+
+	async function connectClient( clientId: string, userId: number ): Promise< TestClient > {
+		const client = new TestClient( clientId, userId );
+		testClients.push( client );
+		await client.connect( baseUrl );
+		return client;
+	}
+
+	/** Write ten paragraphs in the shape that Gutenberg uses: text values in a top-level map. */
+	function writePost( document: Y.Doc, paragraphLength = 200 ): void {
+		const map = document.getMap( 'document' );
+		document.transact( () => {
+			for ( let index = 0; index < 10; index += 1 ) {
+				map.set( `paragraph-${ index }`, new Y.Text( 'x'.repeat( paragraphLength ) ) );
+			}
+		} );
+	}
+
+	/** Edit a post many times without a change to its length. Each edit leaves a record in the document. */
+	function addHistory( document: Y.Doc, edits: number ): void {
+		const texts = Array.from( document.getMap( 'document' ).values() ) as Y.Text[];
+		document.transact( () => {
+			for ( let edit = 0; edit < edits; edit += 1 ) {
+				const text = texts[ edit % texts.length ];
+				assert.ok( text );
+				const position = ( edit * 7919 ) % text.length;
+				text.insert( position, 'ab' );
+				text.delete( ( position + 3 ) % ( text.length - 2 ), 2 );
+			}
+		} );
+	}
+
+	function postText( document: Y.Doc | undefined ): string {
+		return JSON.stringify( document?.getMap( 'document' ).toJSON() ?? null );
+	}
+
+	async function counterValue( name: string, labels: Record< string, string > ): Promise< number > {
+		return ( await metricValues( name ) )
+			.filter( value =>
+				Object.entries( labels ).every(
+					( [ key, label ] ) => ( value.labels as Record< string, string > )[ key ] === label
+				)
+			)
+			.reduce( ( total, value ) => total + value.value, 0 );
+	}
+
+	before( async () => {
+		logLines = [];
+		mock.method( console, 'warn', ( line: string ) => {
+			logLines.push( line );
+		} );
+		backend = createWorkerRoomBackend( WORKER_COUNT, {
+			documentSizeLimits: {
+				maxBytes: LIMIT_BYTES,
+				measureIntervalBytes: 8 * 1024,
+				cooldown: 60_000,
+			},
+		} );
+		rtcServer = createRtcServer( { connectionTimeout: 60_000, roomBackend: backend } );
+		rtcServer.server.listen( 0, '127.0.0.1' );
+		await once( rtcServer.server, 'listening' );
+		baseUrl = `ws://127.0.0.1:${ ( rtcServer.server.address() as AddressInfo ).port }`;
+	} );
+
+	afterEach( async () => {
+		await Promise.all( testClients.splice( 0 ).map( client => client.close() ) );
+	} );
+
+	after( async () => {
+		rtcServer.wss.close();
+		await new Promise< void >( resolve => rtcServer.server.close( () => resolve() ) );
+		await backend.close();
+		mock.restoreAll();
+	} );
+
+	it( 'closes the room for each client, keeps their other rooms, and gives the clean document to a tab that reloads', async () => {
+		const room = roomAt( 0 );
+		const otherRoom = roomAt( 1 );
+		const resetsBefore = await counterValue( 'wpvip_rtc_document_resets_total', {
+			room_kind: 'postType/post',
+		} );
+		const closesBefore = await counterValue( 'wpvip_rtc_room_connections_closed_total', {
+			reason: 'document_reset',
+		} );
+		const writer = await connectClient( 'reset-writer', 1 );
+		const reader = await connectClient( 'reset-reader', 2 );
+		const writerDocument = writer.subscribe( room );
+		const readerDocument = reader.subscribe( room );
+		writer.subscribe( otherRoom );
+		reader.subscribe( otherRoom );
+		writePost( writerDocument );
+		await waitFor( () => postText( readerDocument ) === postText( writerDocument ) );
+
+		// Many small edits, sent as they occur, until the document passes the limit.
+		for ( let round = 0; round < 50 && ! writer.closedRooms.has( room ); round += 1 ) {
+			addHistory( writerDocument, 200 );
+			// eslint-disable-next-line no-await-in-loop -- send the edits in order.
+			await new Promise< void >( resolve => setTimeout( resolve, 5 ) );
+		}
+
+		await waitFor( () => writer.closedRooms.has( room ) && reader.closedRooms.has( room ) );
+		assert.strictEqual( writer.closedRooms.get( room ), RESET_CODE );
+		assert.strictEqual( reader.closedRooms.get( room ), RESET_CODE );
+		assert.strictEqual( writer.physicalCloseCode, undefined );
+		assert.strictEqual( reader.physicalCloseCode, undefined );
+		assert.ok( Y.encodeStateAsUpdate( writerDocument ).byteLength >= LIMIT_BYTES );
+
+		// The other room of the same two sockets still syncs.
+		writer.documents.get( otherRoom )?.getText( 'content' ).insert( 0, 'still syncing' );
+		await waitFor(
+			() => reader.documents.get( otherRoom )?.getText( 'content' ).toJSON() === 'still syncing'
+		);
+		assert.strictEqual( writer.closedRooms.has( otherRoom ), false );
+
+		// The server sends no more data for the room that it reset.
+		const readerBytes = Y.encodeStateAsUpdate( readerDocument ).byteLength;
+		addHistory( writerDocument, 200 );
+		await new Promise< void >( resolve => setTimeout( resolve, 50 ) );
+		assert.strictEqual( Y.encodeStateAsUpdate( readerDocument ).byteLength, readerBytes );
+
+		// A tab from before the reset cannot join the room again.
+		writer.closedRooms.delete( room );
+		writer.subscribe( room );
+		await waitFor( () => writer.closedRooms.get( room ) === RESET_CODE );
+
+		// A tab that reloaded has a new client ID. It gets the clean document: the
+		// content that the server had at the reset, without the edit history.
+		const reloaded = await connectClient( 'reset-reloaded', 3 );
+		const reloadedDocument = reloaded.subscribe( room );
+		await waitFor( () => postText( reloadedDocument ) === postText( readerDocument ) );
+		assert.ok( Y.encodeStateAsUpdate( reloadedDocument ).byteLength * 4 < LIMIT_BYTES );
+		assert.strictEqual( reloaded.closedRooms.has( room ), false );
+
+		await waitFor(
+			async () =>
+				( await counterValue( 'wpvip_rtc_document_resets_total', {
+					room_kind: 'postType/post',
+				} ) ) ===
+				resetsBefore + 1
+		);
+		// Two connections that the reset closed, and the writer that tried to join again.
+		assert.strictEqual(
+			await counterValue( 'wpvip_rtc_room_connections_closed_total', { reason: 'document_reset' } ),
+			closesBefore + 3
+		);
+		const resetLog = logLines
+			.map( line => JSON.parse( line ) as Record< string, unknown > )
+			.find( line => line.event === 'document_reset' );
+		assert.ok( resetLog );
+		assert.strictEqual( resetLog.room, room );
+		assert.strictEqual( resetLog.connections, 2 );
+		assert.ok( ( resetLog.bytes as number ) >= LIMIT_BYTES );
+	} );
+
+	it( 'resets a room when one tab uploads a document that is already too large', async () => {
+		const room = roomAt( 2 );
+		const staleTab = await connectClient( 'upload-stale', 1 );
+		const otherTab = await connectClient( 'upload-other', 2 );
+		otherTab.subscribe( room );
+		// The tab was open for a long time and holds a large document from before
+		// a server restart. It sends the full document when it joins.
+		const staleDocument = new Y.Doc();
+		writePost( staleDocument );
+		addHistory( staleDocument, 5000 );
+		staleTab.documents.set( room, staleDocument );
+		staleTab.subscribeExisting( room );
+
+		await waitFor( () => staleTab.closedRooms.has( room ) && otherTab.closedRooms.has( room ) );
+
+		assert.strictEqual( staleTab.closedRooms.get( room ), RESET_CODE );
+		assert.strictEqual( otherTab.closedRooms.get( room ), RESET_CODE );
+	} );
+
+	it( 'does not reset a room whose large document is mostly content', async () => {
+		const room = roomAt( 3 );
+		const writer = await connectClient( 'content-writer', 1 );
+		const reader = await connectClient( 'content-reader', 2 );
+		const writerDocument = writer.subscribe( room );
+		const readerDocument = reader.subscribe( room );
+
+		writePost( writerDocument, 20 * 1024 );
+
+		await waitFor( () => postText( readerDocument ) === postText( writerDocument ) );
+		assert.ok( Y.encodeStateAsUpdate( readerDocument ).byteLength > LIMIT_BYTES );
+		assert.strictEqual( writer.closedRooms.has( room ), false );
+		assert.strictEqual( reader.closedRooms.has( room ), false );
+	} );
+
+	it( 'keeps the room small when a reloaded tab joins with the large document that WordPress saved', async () => {
+		const room = roomAt( 4 );
+		const first = await connectClient( 'saved-first', 1 );
+		const firstDocument = first.subscribe( room );
+		writePost( firstDocument );
+		for ( let round = 0; round < 50 && ! first.closedRooms.has( room ); round += 1 ) {
+			addHistory( firstDocument, 200 );
+			// eslint-disable-next-line no-await-in-loop -- send the edits in order.
+			await new Promise< void >( resolve => setTimeout( resolve, 5 ) );
+		}
+		await waitFor( () => first.closedRooms.get( room ) === RESET_CODE );
+
+		// WordPress still has the large document, so a reloaded tab starts from it.
+		const reloaded = await connectClient( 'saved-reloaded', 2 );
+		const reader = await connectClient( 'saved-reader', 3 );
+		const reloadedDocument = new Y.Doc();
+		Y.applyUpdate( reloadedDocument, Y.encodeStateAsUpdate( firstDocument ) );
+		assert.ok( Y.encodeStateAsUpdate( reloadedDocument ).byteLength >= LIMIT_BYTES );
+		reloaded.documents.set( room, reloadedDocument );
+		reloaded.subscribeExisting( room );
+		const readerDocument = reader.subscribe( room );
+
+		await waitFor(
+			() =>
+				postText( readerDocument ) === postText( reloadedDocument ) &&
+				Y.encodeStateAsUpdate( reloadedDocument ).byteLength * 4 < LIMIT_BYTES
+		);
+		// The large document did not come back to the room.
+		assert.ok( Y.encodeStateAsUpdate( readerDocument ).byteLength * 4 < LIMIT_BYTES );
+		assert.strictEqual( reloaded.closedRooms.has( room ), false );
+		assert.strictEqual( reader.closedRooms.has( room ), false );
+	} );
+} );
 
 describe( 'worker replacement', () => {
 	let backend: WorkerRoomBackend;
