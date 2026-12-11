@@ -212,15 +212,15 @@ Every frame starts with the same prefix (version, type, room name) and ends with
 
 ![One multiplex frame, byte by byte](media/multiplex-frame.png)
 
-| Message       | Sent by | Meaning                                                        |
-| ------------- | ------- | -------------------------------------------------------------- |
-| `subscribe`   | client  | Join a room; carries a grant that authorizes this room only    |
-| `subscribed`  | server  | The room is joined; room data can now flow                     |
-| `data`        | both    | An unchanged y-websocket message, tagged with its room         |
-| `unsubscribe` | client  | Leave a room; the connection stays open                        |
-| `room_closed` | server  | The server closed one room (`4004` terminal, `4005` retryable) |
+| Message       | Sent by | Meaning                                                                               |
+| ------------- | ------- | ------------------------------------------------------------------------------------- |
+| `subscribe`   | client  | Join a room; carries a grant that authorizes this room only                           |
+| `subscribed`  | server  | The room is joined; room data can now flow                                            |
+| `data`        | both    | An unchanged y-websocket message, tagged with its room                                |
+| `unsubscribe` | client  | Leave a room; the connection stays open                                               |
+| `room_closed` | server  | The server closed one room (`4004` terminal, `4005` retryable, `4007` document reset) |
 
-Room failures stay scoped to the room: a `4004` or `4005` close stops or retries that room while sibling rooms keep syncing. Connection-scoped closes (for example `4001` token rotation) affect every room and restore them over one replacement socket.
+Room failures stay scoped to the room: a `4004`, `4005` or `4007` close stops or retries that room while sibling rooms keep syncing. Connection-scoped closes (for example `4001` token rotation) affect every room and restore them over one replacement socket.
 
 ## 6. Development Tools
 
@@ -259,3 +259,69 @@ Room failures stay scoped to the room: a `4004` or `4005` close stops or retries
 - **JWT**: JSON Web Tokens - secure method for transmitting information between parties
 - **WebSocket**: Protocol for full-duplex communication over a single TCP connection
 - **Awareness**: Real-time information about user presence and activity in collaborative editing
+
+## Document reset
+
+A Yjs document keeps a record of each deleted item, so a room that stays open for a long time grows even when the post does not. A large document is slow for the server to encode and to send. The document reset is the last-resort fix: the server replaces the large document with a clean copy, and each tab in the room reloads.
+
+The server measures a post document each time it has applied about 256 KiB of updates to it. It resets the room when all of these are true:
+
+1. The encoded document is at least `VIP_RTC_WS_MAX_DOCUMENT_MB`.
+2. The server did not check this room in the last `VIP_RTC_WS_DOCUMENT_RESET_COOLDOWN_SECONDS`.
+3. The encoded document is at least 2 times the size of its clean copy. A post that is large because of its content is thus not reset, because a reset would not make it smaller.
+
+The reset has three steps. The WebSocket server does all of them. WordPress and Gutenberg have no part in it.
+
+1. **Close.** The server sends `room_closed` with code `4007` to each client in the room. Each tab stops syncing that room and shows a dialog with "Copy Post Content" and "Reload" buttons. The tab keeps its document as it was, so the person can copy text that had not yet reached the server.
+2. **Clean.** The server replaces each top-level value of the document (for example the list of blocks) with a new copy of that value. Yjs then drops the edit records inside the old values. The content does not change.
+3. **Hold.** The server keeps the clean document in memory for `VIP_RTC_WS_DOCUMENT_RESET_HOLD_SECONDS`. The first tab that joins the room again gets it.
+
+```
+server -> each tab    room_closed { room: "site-1/postType/post-21", code: 4007 }
+server                clean the document, hold the result          2,966 KB -> 451 KB
+tab                   dialog: "Reload required"
+tab (after reload)    loads the post and its saved document from WordPress, joins the room
+server -> tab         the clean document, with each edit that reached the server before the reset
+tab (next save)       writes the clean document to WordPress
+```
+
+The clean document is not a new Yjs document. It is the large document with one more edit. That is why nothing has to keep old copies out: the copy that WordPress saved is the large document, and it merges into the clean document and adds nothing. A reloaded tab sends only what the clean document does not have.
+
+A tab that holds the document from before the reset must not join the room again. The room would drop text that the tab has not yet sent, and the undo history of the tab would stop working. A tab that was connected at the reset got `4007` and does not join again. A tab that was not connected at that time, for example on a laptop that was asleep, gets `4007` when it joins: the server remembers for one day which page loads were in the room before the reset. Each page load has its own client ID in its tokens, and a reload makes a new one.
+
+What is kept and what is not:
+
+- Each edit that reached the server before the reset is kept, also when it was not saved.
+- Text that a tab typed and had not yet sent is not in the clean document. It is still in that tab, and the person can copy it from the dialog.
+- If no tab joins the room during the hold time, or if the server restarts in that time, a tab that reloads starts from the last saved version of the post. The document is then large again until the next reset.
+- The undo history of each tab is gone after the reload.
+- Until a tab saves the post, WordPress has the large document. A tab that opens the post alone after that time can get the reload dialog directly after it opens the post.
+
+| Server variable                              | Default | Description                                                                 |
+| -------------------------------------------- | ------- | --------------------------------------------------------------------------- |
+| `VIP_RTC_WS_MAX_DOCUMENT_MB`                 | `0`     | Size at which a room is reset. With `0` the server only measures.           |
+| `VIP_RTC_WS_DOCUMENT_RESET_COOLDOWN_SECONDS` | `600`   | Minimum time between two checks of the same large document.                 |
+| `VIP_RTC_WS_DOCUMENT_RESET_HOLD_SECONDS`     | `1800`  | Time for which the server holds the clean document of a room that it reset. |
+
+| Metric                                                             | Description                                                             |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `wpvip_rtc_document_bytes`                                         | Encoded size of each measured document                                  |
+| `wpvip_rtc_document_size_ratio`                                    | Encoded size divided by the size of the clean copy, for large documents |
+| `wpvip_rtc_document_resets_total`                                  | Number of resets                                                        |
+| `wpvip_rtc_document_reset_bytes`                                   | Encoded size of each document that was reset                            |
+| `wpvip_rtc_document_reset_connections`                             | Number of connections that each reset closed                            |
+| `wpvip_rtc_room_connections_closed_total{reason="document_reset"}` | Room connections closed by a reset, and joins refused after it          |
+
+The server also writes a `document_reset` log line with the room, the sizes, and the number of connections.
+
+The code is in `websocket-server/document-reset.ts` (measure, clean, hold) and `websocket-server/room-visitors.ts` (page loads from before a reset).
+
+The browser test `tests/e2e/specs/document-reset.spec.ts` needs a server with a small limit. It is skipped without `VIP_RTC_WS_MAX_DOCUMENT_MB`:
+
+```sh
+# WebSocket server
+VIP_RTC_WS_MAX_DOCUMENT_MB=0.03 VIP_RTC_WS_DOCUMENT_RESET_COOLDOWN_SECONDS=5 npm run dev:websocket-server
+
+# Test
+VIP_RTC_WS_MAX_DOCUMENT_MB=0.03 npm run test:e2e -- tests/e2e/specs/document-reset.spec.ts
+```
