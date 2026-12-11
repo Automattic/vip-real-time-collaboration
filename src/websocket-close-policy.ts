@@ -8,6 +8,12 @@ export type WebSocketCloseScope = 'physical' | 'room';
  */
 export const MULTIPLEX_PROTOCOL_FAILURE_CLOSE_CODE = 4006;
 
+/**
+ * Room close code that the server sends when it reset the document of a room.
+ * It must match `DOCUMENT_RESET_CLOSE_CODE` in `websocket-server/config.ts`.
+ */
+export const DOCUMENT_RESET_CLOSE_CODE = 4007;
+
 export interface WebSocketClosePolicy {
 	shouldRetry: boolean;
 	errorCode: ConnectionErrorCode;
@@ -39,6 +45,18 @@ export function getWebSocketClosePolicy(
 	}
 
 	if ( scope === 'room' ) {
+		// The server reset the document of the room because it was too large. This
+		// tab holds the document from before the reset. It must not join the room
+		// again, because the room would drop text that the tab has not yet sent.
+		// The person must reload the page.
+		if ( code === DOCUMENT_RESET_CLOSE_CODE ) {
+			return {
+				shouldRetry: false,
+				errorCode: 'document-reset-required',
+				includeRetryMetadata: false,
+			};
+		}
+
 		const shouldRetry = code === 4005;
 		return {
 			shouldRetry,

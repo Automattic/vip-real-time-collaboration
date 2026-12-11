@@ -18,6 +18,8 @@ type WordPressConnectionError = NonNullable< DisconnectedStatus[ 'error' ] >;
 export type ConnectionErrorCode =
 	| `${ WordPressConnectionError[ 'code' ] }`
 	| 'collaborator-limit-exceeded'
+	// Gutenberg does not know this code. The plugin shows its own modal for it.
+	| 'document-reset-required'
 	| 'room-connection-limit-exceeded';
 
 export interface ConnectionError extends Error {

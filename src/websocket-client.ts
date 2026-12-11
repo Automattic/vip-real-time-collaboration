@@ -489,6 +489,15 @@ export function createWebSocketConnection(
 					retryState.eligible = false;
 				}
 
+				// The server reset the document of this room, and this tab holds the
+				// document from before the reset. Also stop the sync between the tabs
+				// of this browser. A tab that reloaded would otherwise send the new
+				// state to this tab, and this tab must keep its content as it was so
+				// that the person can copy it.
+				if ( closePolicy.errorCode === 'document-reset-required' ) {
+					provider.disconnectBc();
+				}
+
 				// Retry-state fields drive Gutenberg's default modal (countdown
 				// and threshold-based reveal). Omit them for errors handled by
 				// our custom modal so the `editor.isSyncConnectionErrorHandled`

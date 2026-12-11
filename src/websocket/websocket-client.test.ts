@@ -601,6 +601,42 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		}
 	} );
 
+	it( 'stops for good after a document reset and keeps its document as it was', async t => {
+		const disconnectBc = t.mock.method( WebsocketProvider.prototype, 'disconnectBc' );
+		const context = await createProvider();
+		try {
+			const physical = FakePhysicalWebSocket.instances[ 0 ];
+			assert.ok( physical );
+			physical.emitOpen();
+			acknowledgeInitialRoom( physical );
+			const disconnectsBefore = disconnectBc.mock.callCount();
+
+			physical.emitMessage(
+				encodeMessage( {
+					type: 'room_closed',
+					room: 'site-1/postType/page-123',
+					code: 4007,
+				} )
+			);
+
+			// The plugin shows its own dialog for this code. Retry fields would
+			// make Gutenberg show its dialog with a countdown.
+			const status = lastStatus( context.statuses );
+			assert.strictEqual( status.status, 'disconnected' );
+			assert.strictEqual( status.error?.code, 'document-reset-required' );
+			assert.ok( ! ( 'willAutoRetryInMs' in status ) );
+			assert.ok( ! ( 'backgroundRetriesFailed' in status ) );
+			// A reloaded tab of this browser must not change the document of this tab.
+			assert.strictEqual( disconnectBc.mock.callCount(), disconnectsBefore + 1 );
+			// The tab does not ask for a token to join the room again.
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.strictEqual( authFetchCount, 1 );
+		} finally {
+			destroyProvider( context );
+		}
+	} );
+
 	it( 'cancels a pending room retry when the provider is destroyed during backoff', async () => {
 		let finishBackoff = (): void => {};
 		const backoff = new Promise< void >( resolve => {

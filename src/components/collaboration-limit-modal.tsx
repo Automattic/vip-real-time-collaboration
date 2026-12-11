@@ -42,6 +42,10 @@ interface ConnectionErrorMessage {
 // upgrade wouldn't resolve.
 const UPGRADE_ERROR_CODE: ConnectionErrorCode = 'collaborator-limit-exceeded';
 
+// The server reset a document that was too large. The tab cannot join the room
+// again, so the dialog offers a reload in place of the link back to the post list.
+const RESET_ERROR_CODE: ConnectionErrorCode = 'document-reset-required';
+
 type UpgradeState = 'idle' | 'submitting' | 'success';
 
 function getConnectionErrorMessage(
@@ -55,6 +59,16 @@ function getConnectionErrorMessage(
 			title: __( 'Too many open connections', 'vip-real-time-collaboration' ),
 			body: __(
 				'This page has reached its active collaborator limit.',
+				'vip-real-time-collaboration'
+			),
+		};
+	}
+
+	if ( errorCode === RESET_ERROR_CODE ) {
+		return {
+			title: __( 'Reload required', 'vip-real-time-collaboration' ),
+			body: __(
+				'The editing history of this post became too large, so the collaboration session was restarted. Reload the page to continue editing. Recent changes may be missing after the reload, so copy the post content first if you need them.',
 				'vip-real-time-collaboration'
 			),
 		};
@@ -136,6 +150,7 @@ export function CollaborationLimitModal() {
 	const errorCode =
 		connectionStatus?.status === 'disconnected' ? connectionStatus.error?.code : undefined;
 	const isUpgradeLimit = errorCode === UPGRADE_ERROR_CODE;
+	const isDocumentReset = errorCode === RESET_ERROR_CODE;
 
 	const telemetryFired = useRef( false );
 
@@ -208,21 +223,34 @@ export function CollaborationLimitModal() {
 						: body }
 				</p>
 				<HStack justify="right">
-					<Button
-						__next40pxDefaultSize
-						href={ editPostHref }
-						isDestructive={ ! isSuccess }
-						variant={ isSuccess ? 'primary' : 'tertiary' }
-					>
-						{ backButtonLabel }
-					</Button>
+					{ ! isDocumentReset && (
+						<Button
+							__next40pxDefaultSize
+							href={ editPostHref }
+							isDestructive={ ! isSuccess }
+							variant={ isSuccess ? 'primary' : 'tertiary' }
+						>
+							{ backButtonLabel }
+						</Button>
+					) }
 					<Button
 						__next40pxDefaultSize
 						ref={ copyButtonRef }
-						variant={ isUpgradeLimit ? 'secondary' : 'primary' }
+						variant={ isUpgradeLimit || isDocumentReset ? 'secondary' : 'primary' }
 					>
 						{ __( 'Copy Post Content', 'vip-real-time-collaboration' ) }
 					</Button>
+					{ isDocumentReset && (
+						<Button
+							__next40pxDefaultSize
+							variant="primary"
+							onClick={ () => {
+								window.location.reload();
+							} }
+						>
+							{ __( 'Reload', 'vip-real-time-collaboration' ) }
+						</Button>
+					) }
 					{ isUpgradeLimit && ! isSuccess && (
 						<Button
 							__next40pxDefaultSize

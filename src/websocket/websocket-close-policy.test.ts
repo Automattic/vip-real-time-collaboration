@@ -1,7 +1,9 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 
+import { DOCUMENT_RESET_CLOSE_CODE as SERVER_DOCUMENT_RESET_CLOSE_CODE } from '../../websocket-server/config';
 import {
+	DOCUMENT_RESET_CLOSE_CODE,
 	MULTIPLEX_PROTOCOL_FAILURE_CLOSE_CODE,
 	getWebSocketClosePolicy,
 	getWebSocketCloseScope,
@@ -13,6 +15,10 @@ function closeEvent( code: number ): CloseEvent {
 }
 
 describe( 'websocket close policy', () => {
+	it( 'uses the same document reset code as the server', () => {
+		assert.strictEqual( DOCUMENT_RESET_CLOSE_CODE, SERVER_DOCUMENT_RESET_CLOSE_CODE );
+	} );
+
 	it( 'maps physical and room close codes to their owned retry policy', () => {
 		const cases = [
 			[
@@ -57,6 +63,21 @@ describe( 'websocket close policy', () => {
 				'room',
 				[ 4002, 4004, 4999 ],
 				{ shouldRetry: false, errorCode: 'unknown-error', includeRetryMetadata: false },
+			],
+			[
+				'room',
+				[ DOCUMENT_RESET_CLOSE_CODE ],
+				{
+					shouldRetry: false,
+					errorCode: 'document-reset-required',
+					includeRetryMetadata: false,
+				},
+			],
+			// The reset code has its meaning only for a room.
+			[
+				'physical',
+				[ DOCUMENT_RESET_CLOSE_CODE ],
+				{ shouldRetry: true, errorCode: 'unknown-error', includeRetryMetadata: true },
 			],
 		] as const;
 
