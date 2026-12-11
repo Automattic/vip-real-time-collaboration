@@ -136,7 +136,7 @@ function untrackSocket( socket: RoomWebSocket ): void {
 export const localRoomBackend: RoomBackend = {
 	createConnection( room, { send, onClose } ) {
 		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
-			if ( payload !== KEEPALIVE_MESSAGE && idleTicksBySocket.has( roomSocket ) ) {
+			if ( idleTicksBySocket.has( roomSocket ) ) {
 				idleTicksBySocket.set( roomSocket, 0 );
 			}
 			send( encodeFrame( room, payload ), callback );

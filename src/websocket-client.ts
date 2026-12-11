@@ -520,7 +520,6 @@ export function createWebSocketConnection(
 				const closeScope = getWebSocketCloseScope( event );
 				const closePolicy = getWebSocketClosePolicy( closeScope, closeCode, roomLimitExceeded );
 				hasConnectionError = true;
-				lastGraceAt = null;
 				if ( syncedAt !== null && Date.now() - syncedAt >= CONNECTION_STABLE_RESET_DELAY_MS ) {
 					retryState.attempts = 1;
 				}
