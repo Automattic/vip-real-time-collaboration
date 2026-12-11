@@ -26,6 +26,29 @@ interface ProviderLifecycleObserver {
 	destroyCount: () => number;
 }
 
+class FakeDocument extends EventTarget {
+	public visibilityState: DocumentVisibilityState = 'hidden';
+
+	public setVisibility( state: DocumentVisibilityState ): void {
+		this.visibilityState = state;
+		this.dispatchEvent( new Event( 'visibilitychange' ) );
+	}
+}
+
+function installFakeDocument(): { document: FakeDocument; restore: () => void } {
+	const fakeDocument = new FakeDocument();
+	Object.defineProperty( globalThis, 'document', {
+		configurable: true,
+		value: fakeDocument,
+	} );
+	return {
+		document: fakeDocument,
+		restore: () => {
+			delete ( globalThis as { document?: Document } ).document;
+		},
+	};
+}
+
 let activeContexts: ProviderContext[] = [];
 
 beforeEach( () => {
@@ -44,7 +67,7 @@ afterEach( () => {
 } );
 
 async function createProvider(
-	waitBeforeRetry: ( delayInMs: number ) => Promise< void > = async () => {},
+	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void > = async () => {},
 	PhysicalWebSocket: typeof WebSocket = FakePhysicalWebSocket as unknown as typeof WebSocket
 ): Promise< ProviderContext > {
 	const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
@@ -603,10 +626,14 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 
 	it( 'cancels a pending room retry when the provider is destroyed during backoff', async () => {
 		let finishBackoff = (): void => {};
+		let retrySignal: AbortSignal | undefined;
 		const backoff = new Promise< void >( resolve => {
 			finishBackoff = resolve;
 		} );
-		const context = await createProvider( () => backoff );
+		const context = await createProvider( ( _delayInMs, signal ) => {
+			retrySignal = signal;
+			return backoff;
+		} );
 		const physical = FakePhysicalWebSocket.instances[ 0 ];
 		assert.ok( physical );
 		physical.emitOpen();
@@ -624,7 +651,9 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		assert.strictEqual( status.status, 'disconnected' );
 		assert.strictEqual( status.error?.code, 'unknown-error' );
 		assert.strictEqual( status.willAutoRetryInMs, 2000 );
+		assert.strictEqual( retrySignal?.aborted, false );
 		destroyProvider( context );
+		assert.strictEqual( retrySignal?.aborted, true );
 		finishBackoff();
 		await Promise.resolve();
 		await Promise.resolve();
@@ -694,6 +723,108 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			destroyProvider( context );
 		} finally {
 			lifecycle.cleanup();
+		}
+	} );
+
+	it( 'resets retry attempts only after a reconnected room stays synced', async t => {
+		t.mock.timers.enable( { apis: [ 'Date' ], now: Date.now() } );
+		const context = await createProvider();
+
+		// Disconnect twice without syncing so backoff escalates from 2s to 4s.
+		const first = FakePhysicalWebSocket.instances[ 0 ];
+		assert.ok( first );
+		first.emitOpen();
+		acknowledgeInitialRoom( first );
+		first.emitClose( 1011 );
+		await Promise.resolve();
+		await Promise.resolve();
+
+		const second = FakePhysicalWebSocket.instances[ 1 ];
+		assert.ok( second );
+		second.emitOpen();
+		acknowledgeInitialRoom( second );
+		second.emitClose( 1011 );
+		const secondStatus = lastStatus( context.statuses );
+		assert.strictEqual( secondStatus.status, 'disconnected' );
+		assert.strictEqual( secondStatus.willAutoRetryInMs, 4000 );
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// A room closed right after its sync keeps backing off.
+		const third = FakePhysicalWebSocket.instances[ 2 ];
+		assert.ok( third );
+		third.emitOpen();
+		acknowledgeInitialRoom( third );
+		emitServerSyncStep2( third, context.doc );
+		third.emitClose( 1011 );
+		const statusAfterQuickClose = lastStatus( context.statuses );
+		assert.strictEqual( statusAfterQuickClose.status, 'disconnected' );
+		assert.strictEqual( statusAfterQuickClose.willAutoRetryInMs, 8000 );
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// A room that stays synced for 2s resets backoff to the 2s base delay.
+		const fourth = FakePhysicalWebSocket.instances[ 3 ];
+		assert.ok( fourth );
+		fourth.emitOpen();
+		acknowledgeInitialRoom( fourth );
+		emitServerSyncStep2( fourth, context.doc );
+		t.mock.timers.tick( 2000 );
+		fourth.emitClose( 1011 );
+
+		const statusAfterStableSync = lastStatus( context.statuses );
+		assert.strictEqual( statusAfterStableSync.status, 'disconnected' );
+		assert.strictEqual( statusAfterStableSync.willAutoRetryInMs, 2000 );
+		assert.strictEqual( statusAfterStableSync.backgroundRetriesFailed, false );
+	} );
+
+	it( 'wakes a pending retry on visibilitychange after the minimum retry gap', async t => {
+		t.mock.timers.enable( { apis: [ 'setTimeout', 'Date' ] } );
+		const fakeDoc = installFakeDocument();
+		let context: ProviderContext | undefined;
+		try {
+			// Omit waitBeforeRetry so this exercises the real abortable backoff timer.
+			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+				fetchToken: () => {
+					authFetchCount += 1;
+					return Promise.resolve( `grant-${ authFetchCount }` );
+				},
+			} );
+			context = await createProviderFromCreator( providerCreator, '123' );
+
+			// Fail twice so the provider enters a 4s backoff wait.
+			FakePhysicalWebSocket.instances[ 0 ]?.emitClose( 1011 );
+			t.mock.timers.tick( 2000 );
+			await Promise.resolve();
+			await Promise.resolve();
+
+			FakePhysicalWebSocket.instances[ 1 ]?.emitClose( 1011 );
+			const secondStatus = lastStatus( context.statuses );
+			assert.strictEqual( secondStatus.status, 'disconnected' );
+			assert.strictEqual( secondStatus.willAutoRetryInMs, 4000 );
+
+			// Returning after only 1s (< 2s minimum gap) must not bypass backoff.
+			t.mock.timers.tick( 1000 );
+			fakeDoc.document.setVisibility( 'visible' );
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.strictEqual( authFetchCount, 2 );
+
+			// Returning once 2s have elapsed wakes the 4s wait immediately.
+			fakeDoc.document.setVisibility( 'hidden' );
+			t.mock.timers.tick( 1000 );
+			fakeDoc.document.setVisibility( 'visible' );
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.strictEqual( authFetchCount, 3 );
+			assert.strictEqual( FakePhysicalWebSocket.instances.length, 3 );
+		} finally {
+			if ( context !== undefined ) {
+				destroyProvider( context );
+			}
+			fakeDoc.restore();
+			t.mock.timers.reset();
 		}
 	} );
 } );

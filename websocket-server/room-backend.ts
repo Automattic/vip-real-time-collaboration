@@ -83,13 +83,68 @@ function encodeFrame( room: string, payload: Uint8Array ): RoomFrame {
 	return frame;
 }
 
+// The y-websocket client closes a room that receives no message for 30 seconds.
+// Browser timer throttling can delay a background tab's 15-second awareness
+// refresh to 60 seconds, and collection rooms do not relay awareness at all.
+// One shared timer sends a no-op empty awareness message to connections that
+// have had no outbound frame for 4 ticks (15-20 seconds).
+const KEEPALIVE_MESSAGE = Uint8Array.of( 1, 1, 0 );
+const KEEPALIVE_CHECK_INTERVAL_MS = 5_000;
+const KEEPALIVE_IDLE_TICKS = 4;
+
+const idleTicksBySocket = new Map< RoomWebSocket, number >();
+let keepaliveInterval: ReturnType< typeof setInterval > | null = null;
+
+function sendKeepalive( socket: RoomWebSocket ): void {
+	try {
+		socket.send( KEEPALIVE_MESSAGE, error => {
+			if ( error ) {
+				socket.close();
+			}
+		} );
+	} catch {
+		socket.close();
+	}
+}
+
+function trackSocket( socket: RoomWebSocket ): void {
+	if ( socket.readyState !== socket.OPEN ) {
+		return;
+	}
+	idleTicksBySocket.set( socket, 0 );
+	keepaliveInterval ??= setInterval( () => {
+		for ( const [ tracked, idleTicks ] of idleTicksBySocket ) {
+			if ( idleTicks + 1 < KEEPALIVE_IDLE_TICKS ) {
+				idleTicksBySocket.set( tracked, idleTicks + 1 );
+			} else {
+				idleTicksBySocket.set( tracked, 0 );
+				sendKeepalive( tracked );
+			}
+		}
+	}, KEEPALIVE_CHECK_INTERVAL_MS );
+}
+
+function untrackSocket( socket: RoomWebSocket ): void {
+	idleTicksBySocket.delete( socket );
+	if ( idleTicksBySocket.size === 0 && keepaliveInterval !== null ) {
+		clearInterval( keepaliveInterval );
+		keepaliveInterval = null;
+	}
+}
+
 /** Holds each room in the calling thread. */
 export const localRoomBackend: RoomBackend = {
 	createConnection( room, { send, onClose } ) {
 		const roomSocket = new RoomWebSocket( ( payload, callback ) => {
+			if ( idleTicksBySocket.has( roomSocket ) ) {
+				idleTicksBySocket.set( roomSocket, 0 );
+			}
 			send( encodeFrame( room, payload ), callback );
 		} );
-		roomSocket.once( 'close', onClose );
+		roomSocket.once( 'close', () => {
+			untrackSocket( roomSocket );
+			onClose();
+		} );
 
 		const measure = ( work: () => void, onDone?: RoomWorkCallback ): void => {
 			const connectionsBefore = roomConnectionCount( room );
@@ -107,12 +162,13 @@ export const localRoomBackend: RoomBackend = {
 					// A collection room does not use y-websocket-server. See `collection-room.ts`.
 					if ( isCollectionRoom( room ) ) {
 						setupCollectionConnection( roomSocket, room );
-						return;
+					} else {
+						// `setupWSConnection` reads the request only when no document name is given.
+						setupWSConnection( roomSocket as unknown as WebSocket, {} as IncomingMessage, {
+							docName: room,
+						} );
 					}
-					// `setupWSConnection` reads the request only when no document name is given.
-					setupWSConnection( roomSocket as unknown as WebSocket, {} as IncomingMessage, {
-						docName: room,
-					} );
+					trackSocket( roomSocket );
 				}, onDone ),
 			receive: ( payload, onDone ) =>
 				measure( () => {
