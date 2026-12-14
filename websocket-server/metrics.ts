@@ -1,9 +1,22 @@
 import http from 'http';
-import { register, Counter, Gauge, Histogram } from 'prom-client';
+import {
+	collectDefaultMetrics,
+	exponentialBuckets,
+	register,
+	Counter,
+	Gauge,
+	Histogram,
+} from 'prom-client';
 
-import { getActiveClientCount, getActiveConnectionCount } from './connection-limits';
+import {
+	getActiveClientCount,
+	getActiveCollaboratorCount,
+	getActiveConnectionCount,
+} from './connection-limits';
+import { monitorServerErrors } from './error-logging';
 import { getRawDataSizeBytes, getRequestPathname } from './utils';
 
+import type { ProtocolMessage } from './protocol';
 import type { RawData, WebSocketServer } from 'ws';
 
 /**
@@ -20,13 +33,15 @@ const METRICS_NAMESPACE = 'wpvip_rtc';
  * ------------------------------------------------------------
  */
 const metricsTrackReconnectsWindow =
-	parseInt( process.env.METRICS_TRACK_RECONNECTS_WINDOW || '', 10 ) || 60;
+	parseInt( process.env.METRICS_TRACK_RECONNECTS_WINDOW || '', 10 ) || 300;
 
 /**
  * ------------------------------------------------------------
  * In Memory State
  * ------------------------------------------------------------
  */
+let defaultMetricsRegistered = false;
+
 // Track recent disconnections for reconnection time measurement
 const recentDisconnects = new Map< string, number >(); // wp_client_id -> disconnect_timestamp
 
@@ -45,6 +60,22 @@ const activeClientsGauge = new Gauge( {
 	help: 'Number of active clients (unique connections by wp_client_id)',
 } );
 
+const activeCollaboratorsGauge = new Gauge( {
+	name: `${ METRICS_NAMESPACE }_active_collaborators`,
+	help: 'Number of active collaborators (unique WordPress users by user_id)',
+} );
+
+const activeRoomConnectionsGauge = new Gauge( {
+	name: `${ METRICS_NAMESPACE }_active_room_connections`,
+	help: 'Number of active logical multiplex room connections',
+} );
+
+const peakRoomsPerConnectionHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_peak_rooms_per_connection`,
+	help: 'Peak number of active logical room connections per multiplex connection',
+	buckets: [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 40 ],
+} );
+
 const messagesCounter = new Counter( {
 	name: `${ METRICS_NAMESPACE }_messages_total`,
 	help: 'Total number of WebSocket messages exchanged',
@@ -59,6 +90,12 @@ const connectionCloseCounter = new Counter( {
 	name: `${ METRICS_NAMESPACE }_connections_closed_total`,
 	help: 'Total number of WebSocket connections closed',
 	labelNames: [ 'code' ],
+} );
+
+const roomConnectionCloseCounter = new Counter( {
+	name: `${ METRICS_NAMESPACE }_room_connections_closed_total`,
+	help: 'Total number of logical multiplex room connections closed',
+	labelNames: [ 'reason' ],
 } );
 
 const connectionFailuresCounter = new Counter( {
@@ -76,7 +113,21 @@ const connectionDurationHistogram = new Histogram( {
 const reconnectionTimeHistogram = new Histogram( {
 	name: `${ METRICS_NAMESPACE }_reconnection_time_seconds`,
 	help: 'Time between WebSocket disconnection and reconnection in seconds',
-	buckets: [ 0.1, 0.5, 1, 2, 5, 10, 15, 30, 60 ], // 100ms to 60s
+	buckets: [ 0.1, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300 ], // 100ms to 5m
+} );
+
+const messageDurationHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_message_duration_seconds`,
+	help: 'Time to handle one inbound multiplex message, by message type and room kind',
+	labelNames: [ 'type', 'room_kind', 'is_collection' ],
+	buckets: [ 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 3, 10 ], // 100µs to 10s
+} );
+
+const syncReplyBytesHistogram = new Histogram( {
+	name: `${ METRICS_NAMESPACE }_sync_reply_bytes`,
+	help: 'Size of each sync step 2 reply to a client, by room kind. A client with no document state receives the full document.',
+	labelNames: [ 'room_kind', 'is_collection' ],
+	buckets: exponentialBuckets( 1024, 4, 8 ), // 1 KiB to 16 MiB
 } );
 
 /**
@@ -87,6 +138,7 @@ const reconnectionTimeHistogram = new Histogram( {
 function reconcileConnectedClients( wss: WebSocketServer ): void {
 	activeConnectionsGauge.set( getActiveConnectionCount( wss ) );
 	activeClientsGauge.set( getActiveClientCount( wss ) );
+	activeCollaboratorsGauge.set( getActiveCollaboratorCount( wss ) );
 }
 
 export function recordMessage( data: RawData, isBinary: boolean ): void {
@@ -97,24 +149,153 @@ export function recordMessage( data: RawData, isBinary: boolean ): void {
 	}
 }
 
+export type MessageType =
+	| 'subscribe'
+	| 'unsubscribe'
+	| 'sync_step1'
+	| 'sync_step2'
+	| 'update'
+	| 'awareness'
+	| 'other';
+
+export function getMessageType( message: ProtocolMessage ): MessageType {
+	if ( message.type === 'subscribe' || message.type === 'unsubscribe' ) {
+		return message.type;
+	}
+	if ( message.type !== 'data' ) {
+		return 'other';
+	}
+
+	// A data payload is an unchanged y-websocket message. Its first byte is the
+	// message type (0 sync, 1 awareness). For a sync message, the second byte is
+	// the sync type (0 step 1, 1 step 2, 2 update). Each value fits in one varint byte.
+	const [ messageType, syncType ] = message.payload;
+	if ( messageType === 1 ) {
+		return 'awareness';
+	}
+	if ( messageType !== 0 ) {
+		return 'other';
+	}
+	switch ( syncType ) {
+		case 0:
+			return 'sync_step1';
+		case 1:
+			return 'sync_step2';
+		case 2:
+			return 'update';
+		default:
+			return 'other';
+	}
+}
+
+export interface RoomLabels {
+	room_kind:
+		| 'postType/post'
+		| 'postType/other'
+		| 'taxonomy/category'
+		| 'taxonomy/post_tag'
+		| 'taxonomy/other'
+		| 'root/comment'
+		| 'root/other'
+		| 'other';
+	is_collection: 'true' | 'false';
+}
+
+export const UNKNOWN_ROOM_LABELS: RoomLabels = { room_kind: 'other', is_collection: 'false' };
+
+// Room names are `site-{blogId}/{entityKind}/{entityName}-{objectId}`, where the
+// object ID is a post ID or `collection`.
+const ROOM_NAME_PATTERN = /^site-\d+\/([^/]+)\/(.+)-(\d+|collection)$/;
+
+// A logged-in user can get a signed grant for a room with any entity kind and
+// name, so the text of a room name must never become a label value. Each
+// entity type that is not in this list maps to an `other` value.
+const KNOWN_ROOM_KINDS = new Map< string, RoomLabels[ 'room_kind' ] >( [
+	[ 'postType/post', 'postType/post' ],
+	[ 'taxonomy/category', 'taxonomy/category' ],
+	[ 'taxonomy/post_tag', 'taxonomy/post_tag' ],
+	[ 'root/comment', 'root/comment' ],
+] );
+const OTHER_ROOM_KINDS = new Map< string, RoomLabels[ 'room_kind' ] >( [
+	[ 'postType', 'postType/other' ],
+	[ 'taxonomy', 'taxonomy/other' ],
+	[ 'root', 'root/other' ],
+] );
+
+export function getRoomLabels( room: string ): RoomLabels {
+	const match = ROOM_NAME_PATTERN.exec( room );
+	if ( ! match ) {
+		return UNKNOWN_ROOM_LABELS;
+	}
+	const [ , entityKind = '', entityName = '', objectId ] = match;
+	const roomKind =
+		KNOWN_ROOM_KINDS.get( `${ entityKind }/${ entityName }` ) ?? OTHER_ROOM_KINDS.get( entityKind );
+	if ( ! roomKind ) {
+		return UNKNOWN_ROOM_LABELS;
+	}
+	return { room_kind: roomKind, is_collection: objectId === 'collection' ? 'true' : 'false' };
+}
+
+export function recordMessageDuration(
+	type: MessageType,
+	roomLabels: RoomLabels,
+	durationSeconds: number
+): void {
+	messageDurationHistogram.observe( { type, ...roomLabels }, durationSeconds );
+}
+
+export function recordSyncReplyBytes( roomLabels: RoomLabels, bytes: number ): void {
+	syncReplyBytesHistogram.observe( { ...roomLabels }, bytes );
+}
+
+export function recordRoomOpen(): void {
+	activeRoomConnectionsGauge.inc();
+}
+
+export function recordRoomClose(): void {
+	activeRoomConnectionsGauge.dec();
+}
+
+export type RoomConnectionCloseReason =
+	| 'authorization_rejected' // A room attempt failed grant or authorization checks.
+	| 'grant_expired' // A valid matching grant expired before adapter creation.
+	| 'client_unsubscribe' // A known active room received a client unsubscribe.
+	| 'server_room_close' // An active adapter closed outside client or physical cleanup.
+	| 'physical_connection_close'; // Physical cleanup closed an active room adapter.
+
+export function recordRoomConnectionClose( reason: RoomConnectionCloseReason ): void {
+	roomConnectionCloseCounter.inc( { reason } );
+}
+
+export function recordPeakRoomsPerConnection( peakRooms: number ): void {
+	peakRoomsPerConnectionHistogram.observe( peakRooms );
+}
+
 export function recordConnectionFailure( reason: string ): void {
 	connectionFailuresCounter.inc( { reason } );
 }
 
-export function recordConnectionOpen( wpClientId: string | null, activeClientCount: number ): void {
+export function recordConnectionOpen(
+	wss: WebSocketServer,
+	{ wpClientId }: { wpClientId: string | null }
+): void {
 	activeConnectionsGauge.inc();
-	activeClientsGauge.set( activeClientCount );
+	activeClientsGauge.set( getActiveClientCount( wss ) );
+	activeCollaboratorsGauge.set( getActiveCollaboratorCount( wss ) );
 	checkReconnection( wpClientId );
 }
 
 export function recordConnectionClose(
-	code: number,
-	connectionStartTime: number,
-	wpClientId: string | null,
-	activeClientCount: number
+	wss: WebSocketServer,
+	{
+		code,
+		connectionStartTime,
+		wpClientId,
+	}: { code: number; connectionStartTime: number; wpClientId: string | null }
 ): void {
 	activeConnectionsGauge.dec();
-	activeClientsGauge.set( activeClientCount );
+	activeClientsGauge.set( getActiveClientCount( wss ) );
+	activeCollaboratorsGauge.set( getActiveCollaboratorCount( wss ) );
 	connectionCloseCounter.inc( { code: code.toString() } );
 
 	const now = Date.now();
@@ -175,13 +356,18 @@ function checkReconnection( wpClientId: string | null ): void {
  * ------------------------------------------------------------
  */
 export function createMetricsServer(): http.Server {
+	if ( ! defaultMetricsRegistered ) {
+		collectDefaultMetrics();
+		defaultMetricsRegistered = true;
+	}
+
 	// This is technically a type mismatch, but the function is async for syntactic
 	// benefits. Node.js ignores the return value of the function and manages the
 	// lifecycle of the request via `res` -- e.g., when `res.end()` is called, not
 	// when the promise resolves.
 	//
 	// eslint-disable-next-line @typescript-eslint/no-misused-promises
-	return http.createServer( async ( request, response ) => {
+	const server = http.createServer( async ( request, response ) => {
 		const pathname = getRequestPathname( request );
 
 		if ( pathname === '/metrics' ) {
@@ -199,6 +385,8 @@ export function createMetricsServer(): http.Server {
 		response.writeHead( 404, { 'Content-Type': 'text/plain' } );
 		response.end( 'Not Found' );
 	} );
+	monitorServerErrors( server, 'metrics' );
+	return server;
 }
 
 /**

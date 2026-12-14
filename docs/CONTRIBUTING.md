@@ -11,9 +11,9 @@ Please see [SECURITY.md](SECURITY.md).
 ### Prerequisites
 
 - WordPress 6.7+
-- Custom Gutenberg build in sibling directory (`../gutenberg`)
-  - This plugin currently requires a custom Gutenberg build ([latest release](https://github.com/Automattic/vip-go-mu-plugins-ext/tree/trunk/vip-integrations/gutenberg)). If you use our `wp-env`-based development environment, it expects this custom build to be present in a sibling directory named `gutenberg`.
-  - If you use a different development environment, ensure the custom Gutenberg build is installed and active.
+- [Gutenberg plugin](https://github.com/WordPress/gutenberg/releases) (v23.8.0 or newer)
+  - The `wp-env`-based development environment automatically downloads Gutenberg from GitHub.
+  - If you use a different development environment, ensure the Gutenberg plugin is installed and active.
 - Node.js
 - Docker runtime and Docker Compose
 
@@ -42,11 +42,11 @@ This starts WordPress at `http://localhost:8888` and the local WebSocket server 
 
 The following PHP constants are automatically defined in our development environment:
 
-| Variable                               | Value                    | Description                         |
-| -------------------------------------- | ------------------------ | ----------------------------------- |
-| `VIP_RTC_WS_URL`                       | `ws://localhost:1234`    | WebSocket URL for Yjs sync provider |
-| `VIP_RTC_WS_AUTH_SECRET`               | `vip_rtc_ws_auth_secret` | Secret used to generate auth tokens |
-| `VIP_RTC_WS_AUTH_TOKEN_EXPIRE_SECONDS` | `3600`                   | Auth token expiration in seconds    |
+| Variable                               | Value                     | Description                         |
+| -------------------------------------- | ------------------------- | ----------------------------------- |
+| `VIP_RTC_WS_URL`                       | `ws://localhost:1234/_ws` | WebSocket URL for Yjs sync provider |
+| `VIP_RTC_WS_AUTH_SECRET`               | `vip_rtc_ws_auth_secret`  | Secret used to generate auth tokens |
+| `VIP_RTC_WS_AUTH_TOKEN_EXPIRE_SECONDS` | `3600`                    | Auth token expiration in seconds    |
 
 If you use a different development environment, ensure these variables are set accordingly. Note that `VIP_RTC_WS_AUTH_SECRET` must also be provided as an environment variable to the WebSocket server.
 
@@ -55,7 +55,7 @@ If you use a different development environment, ensure these variables are set a
 - **bin/**: Development scripts for starting/stopping the local environment
 - **build/**: Compiled JavaScript assets (generated)
 - **inc/**: PHP includes and server-side functionality
-- **src/**: TypeScript source files for the front-end components
+- **src/**: TypeScript source files for the websocket client
 - **tests/**: Tests for validating the plugin's functionalities
 - **websocket-server/**: A development Node.js WebSocket server
 - **yjs-inspector/**: Development tool for inspecting Yjs document state
@@ -64,7 +64,7 @@ If you use a different development environment, ensure these variables are set a
 
 ### Yjs Inspector
 
-The development environment includes a Yjs Inspector tool for debugging collaborative document state. When you open a post in the editor, a link to the Yjs Inspector will be logged in your browser's development console. This link opens a web interface where you can inspect the current state ofthe Yjs document, view document history, and debug synchronization issues.
+The development environment includes a Yjs Inspector tool for debugging collaborative document state. `npm run dev` starts it at `http://localhost:5173/`. Load a Yjs document file there to inspect its state. The inspector cannot connect to the VIP WebSocket server, because it does not support the multiplexed transport (see [System Architecture](SYSTEM_ARCHITECTURE.md), section 5.5).
 
 ## Guidelines
 
@@ -75,6 +75,17 @@ The development environment includes a Yjs Inspector tool for debugging collabor
 - Use `npm run format` to automatically format code
 - Ensure TypeScript types are correct with `npm run check-types`
 - Ensure all tests pass before committing
+
+### TypeScript compilers
+
+`npm run check-types` uses the native TypeScript 7 compiler, installed as
+`@typescript/native`. The `typescript` dependency aliases Microsoft's
+`@typescript/typescript6` compatibility package so ESLint, `ts-loader`, and
+`fork-ts-checker-webpack-plugin` can continue using the JavaScript compiler API.
+The two packages expose separate `tsc` and `tsc6` executables, following
+[Microsoft's side-by-side migration guidance](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6-0).
+Keep both dependencies when updating the compiler until these tools support the
+native compiler API.
 
 ### Testing
 

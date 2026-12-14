@@ -2,18 +2,13 @@
 
 namespace VIPRealTimeCollaboration\Compatibility;
 
-use VIPRealTimeCollaboration\Settings\Settings;
-
 defined( 'ABSPATH' ) || exit();
 
 /**
  * Inspects and adjusts the environment to ensure the plugin can load.
  */
 final class Compatibility {
-	public function __construct() {
-		add_filter( 'option_gutenberg-experiments', [ $this, 'enable_sync_collaboration_experiment' ], 10, 1 );
-		add_filter( 'default_option_gutenberg-experiments', [ $this, 'enable_sync_collaboration_experiment' ], 10, 1 );
-	}
+	private const MINIMUM_GUTENBERG_VERSION = '23.8.0';
 
 	public static function admin_notices(): void {
 		if ( ! self::is_gutenberg_plugin_active() ) {
@@ -21,6 +16,18 @@ final class Compatibility {
 				__(
 					'The Gutenberg plugin has not been installed. The VIP Real-Time Collaboration plugin has been disabled.',
 					'vip_real_time_collaboration'
+				),
+				[ 'type' => 'error' ]
+			);
+		} elseif ( ! self::is_gutenberg_plugin_version_compatible() ) {
+			wp_admin_notice(
+				sprintf(
+					/* translators: %s: Minimum required Gutenberg version. */
+					__(
+						'The VIP Real-Time Collaboration plugin requires Gutenberg %s or newer. The VIP Real-Time Collaboration plugin has been disabled.',
+						'vip-real-time-collaboration'
+					),
+					self::MINIMUM_GUTENBERG_VERSION
 				),
 				[ 'type' => 'error' ]
 			);
@@ -38,50 +45,30 @@ final class Compatibility {
 	}
 
 	/**
-	 * Force-enable sync collaboration experiment.
-	 *
-	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via add_filter.
-	 */
-	public function enable_sync_collaboration_experiment( mixed $experiments ): array {
-		global $pagenow;
-
-		if ( ! is_array( $experiments ) ) {
-			$experiments = [];
-		}
-
-		unset( $experiments['gutenberg-sync-collaboration'] );
-
-		// Check if RTC is enabled in settings.
-		$is_vip_rtc_enabled = Settings::is_vip_rtc_enabled();
-
-		// Do not enable on Site Editor, or if RTC is not enabled.
-		if ( 'site-editor.php' === $pagenow || ! $is_vip_rtc_enabled ) {
-			return $experiments;
-		}
-
-		$experiments['gutenberg-sync-collaboration'] = true;
-
-		return $experiments;
-	}
-
-	/**
-	 * Get the supported post types for collaborative editing. This must be run
-	 * after the init hook, as the post types are registered at that point.
-	 *
-	 * @return array<string>
-	 */
-	public static function get_supported_post_types(): array {
-		return get_post_types_by_support( [ 'editor' ] );
-	}
-
-	/**
 	 * Check if the Gutenberg plugin is active.
-	 *
-	 * TODO: Check GUTENBERG_VERSION in production to ensure it is running a
-	 * compatible version.
 	 */
 	private static function is_gutenberg_plugin_active(): bool {
 		return defined( 'IS_GUTENBERG_PLUGIN' ) && constant( 'IS_GUTENBERG_PLUGIN' );
+	}
+
+	/**
+	 * Check if the active Gutenberg plugin version is compatible.
+	 */
+	private static function is_gutenberg_plugin_version_compatible(): bool {
+		if ( ! defined( 'GUTENBERG_VERSION' ) ) {
+			return false;
+		}
+
+		return self::is_compatible_gutenberg_version( constant( 'GUTENBERG_VERSION' ) );
+	}
+
+	/**
+	 * Check a Gutenberg version against the minimum supported version.
+	 *
+	 * @param mixed $version Gutenberg version value.
+	 */
+	private static function is_compatible_gutenberg_version( mixed $version ): bool {
+		return is_string( $version ) && version_compare( $version, self::MINIMUM_GUTENBERG_VERSION, '>=' );
 	}
 
 	/**
@@ -110,6 +97,8 @@ final class Compatibility {
 		// Always add admin notices to communicate issues to the user.
 		add_action( 'admin_notices', [ __CLASS__, 'admin_notices' ], 10, 0 );
 
-		return self::is_gutenberg_plugin_active() && self::is_websocket_url_defined();
+		return self::is_gutenberg_plugin_active()
+			&& self::is_gutenberg_plugin_version_compatible()
+			&& self::is_websocket_url_defined();
 	}
 }

@@ -1,153 +1,58 @@
-import { setPersistence, setupWSConnection } from '@y/websocket-server/utils';
-import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import { RawData, WebSocketServer, type WebSocket } from 'ws';
-
-import { getWpClientId, isRequestAuthenticated } from './auth';
 import {
 	DEFAULT_CONNECTION_TIMEOUT,
 	DEFAULT_HOST,
 	DEFAULT_PORT,
 	JWT_SECRET,
-	WEBSOCKET_CLOSE_CODES,
+	ROOM_WORKERS,
+	SHUTDOWN_TIMEOUT,
 } from './config';
-import { shouldAllowConnection, getActiveClientCount } from './connection-limits';
-import {
-	recordMessage,
-	recordConnectionClose,
-	recordConnectionFailure,
-	createMetricsServer,
-	startMetricsMaintenanceLoop,
-	recordConnectionOpen,
-} from './metrics';
-import { NoopPersistenceProvider } from './noop-persistence-provider';
-import './types';
-import { getRequestPathname } from './utils';
+import { logServerError } from './error-logging';
+import { createMetricsServer, startMetricsMaintenanceLoop } from './metrics';
+import { closeRtcServer, createRtcServer } from './server';
+import { createWorkerRoomBackend } from './worker-room-backend';
 
-import type { Duplex } from 'node:stream';
+// Observe fatal errors without keeping a process with an uncaught exception alive.
+// With Node's default rejection policy, this also observes unhandled rejections.
+process.on( 'uncaughtExceptionMonitor', ( error, origin ) => {
+	logServerError( 'fatal', origin, error );
+} );
 
-/**
- * ------------------------------------------------------------
- * Constants with overrides from environment variables
- * ------------------------------------------------------------
- */
-const wss = new WebSocketServer( { noServer: true } );
+if ( ! JWT_SECRET ) {
+	// eslint-disable-next-line no-console
+	console.error( 'VIP_RTC_WS_AUTH_SECRET environment variable is not set' );
+	process.exit( 1 );
+}
+
 const host = process.env.HOST || DEFAULT_HOST;
 const port = parseInt( process.env.PORT || '', 10 ) || DEFAULT_PORT;
 const connectionTimeout =
 	parseInt( process.env.CONNECTION_TIMEOUT || '', 10 ) || DEFAULT_CONNECTION_TIMEOUT;
+const roomBackend = ROOM_WORKERS > 0 ? createWorkerRoomBackend( ROOM_WORKERS ) : undefined;
+const { server, wss } = createRtcServer( { connectionTimeout, roomBackend } );
 
-/**
- * ------------------------------------------------------------
- * Server Configuration
- * ------------------------------------------------------------
- */
-const server = http.createServer( ( request: IncomingMessage, response: ServerResponse ): void => {
-	const pathname = getRequestPathname( request );
-
-	if ( [ '/cache-healthcheck', '/health', '/ready' ].includes( pathname ) ) {
-		/**
-		 * Used by k8s for LivenessProbe and ReadinessProbe
-		 */
-		response.writeHead( 200, { 'Content-Type': 'text/plain' } );
-		response.end( 'OK' );
-		return;
-	}
-
-	/**
-	 * Return 404 for unknown paths
-	 */
-	response.writeHead( 404, { 'Content-Type': 'text/plain' } );
-	response.end( 'Not Found' );
-} );
-
-// Use NoopPersistenceProvider to avoid persisting document updates to storage
-// while still allowing documents to be evicted from memory when there are
-// no active connections.
-setPersistence( new NoopPersistenceProvider() );
-
-/**
- * ------------------------------------------------------------
- * WebSocket connection handling
- * ------------------------------------------------------------
- */
-wss.on( 'connection', ( ws: WebSocket, request: IncomingMessage ) => {
-	const connectionStartTime = Date.now();
-	const wpClientId = getWpClientId( request, JWT_SECRET );
-
-	/**
-	 * Store client ID on WebSocket for tracking
-	 */
-	ws.wpClientId = wpClientId ?? undefined;
-
-	/**
-	 * Set up the connection
-	 */
-	setupWSConnection( ws, request );
-
-	recordConnectionOpen( wpClientId, getActiveClientCount( wss ) );
-
-	/**
-	 * Track message metrics
-	 */
-	ws.on( 'message', ( data: RawData, isBinary: boolean ): void => {
-		recordMessage( data, isBinary );
-	} );
-
-	/**
-	 * Disconnect after some time to force a reconnect
-	 * with new auth token
-	 */
-	const timeout = setTimeout( (): void => {
-		// 4001 - custom close code for connection timeout
-		ws.close( 4001, WEBSOCKET_CLOSE_CODES.get( 4001 ) );
-	}, connectionTimeout );
-
-	/**
-	 * Clear timeout and update metrics when connection closes
-	 */
-	ws.on( 'close', ( code: number ): void => {
-		clearTimeout( timeout );
-		recordConnectionClose( code, connectionStartTime, wpClientId, getActiveClientCount( wss ) );
-	} );
-} );
-
-server.on( 'upgrade', ( request: IncomingMessage, socket: Duplex, head: Buffer ): void => {
-	/**
-	 * Verify authentication before establishing WebSocket connection
-	 */
-	const authResult = isRequestAuthenticated( request, JWT_SECRET );
-	if ( authResult.authenticated === false ) {
-		recordConnectionFailure( authResult.reason );
-		socket.write( 'HTTP/1.1 401 Unauthorized\r\n\r\n' );
-		socket.destroy();
-		return;
-	}
-
-	wss.handleUpgrade( request, socket, head, ( ws: WebSocket ): void => {
-		/**
-		 * Check connection limits
-		 */
-		if ( ! shouldAllowConnection( wss, getWpClientId( request, JWT_SECRET ) ) ) {
-			recordConnectionFailure( 'connection_limit_exceeded' );
-			ws.close( 4002, WEBSOCKET_CLOSE_CODES.get( 4002 ) );
-			return;
-		}
-
-		wss.emit( 'connection', ws, request );
-	} );
-} );
-
-/**
- * ------------------------------------------------------------
- * Server start
- * ------------------------------------------------------------
- */
 server.listen( port, host, (): void => {
 	// eslint-disable-next-line no-console
-	console.log( `WebSocket server running at ws://${ host }:${ port }` );
+	console.log(
+		`WebSocket server running at ws://${ host }:${ port } with ${ ROOM_WORKERS } room workers`
+	);
 } );
 
-// Start the metrics server only if METRICS_PORT is set.
+// A deploy stops the process with SIGTERM. Tell each client to reconnect before the process exits.
+let shuttingDown = false;
+function shutDown( signal: NodeJS.Signals ): void {
+	if ( shuttingDown ) {
+		return;
+	}
+	shuttingDown = true;
+	// eslint-disable-next-line no-console
+	console.log( `${ signal } received. Closing ${ wss.clients.size } connections.` );
+	void closeRtcServer( { server, wss }, SHUTDOWN_TIMEOUT, roomBackend ).then( () =>
+		process.exit( 0 )
+	);
+}
+process.on( 'SIGTERM', shutDown );
+process.on( 'SIGINT', shutDown );
+
 if ( process.env.METRICS_PORT ) {
 	const metricsPort = parseInt( process.env.METRICS_PORT, 10 );
 	const metricsServer = createMetricsServer();
@@ -155,7 +60,6 @@ if ( process.env.METRICS_PORT ) {
 	metricsServer.listen( metricsPort, host, (): void => {
 		// eslint-disable-next-line no-console
 		console.log( `WebSocket metrics server running at http://${ host }:${ metricsPort }` );
-
 		startMetricsMaintenanceLoop( wss );
 	} );
 }

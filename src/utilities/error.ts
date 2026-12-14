@@ -1,5 +1,7 @@
 import { __ } from '@wordpress/i18n';
 
+import type { ConnectionError } from '@/types/sync';
+
 export function getErrorMessage( error: unknown, defaultMessage?: string ): string {
 	if ( error instanceof Error ) {
 		return error.message;
@@ -28,4 +30,27 @@ export function getErrorMessage( error: unknown, defaultMessage?: string ): stri
 	}
 
 	return defaultMessage ?? __( 'Unknown error', 'vip-real-time-collaboration' );
+}
+
+/**
+ * Map WordPress REST authorization responses from the token endpoint to the
+ * sync error code that Gutenberg uses for its authentication message. Network
+ * and other request failures do not have a trustworthy authorization status.
+ */
+export function getTokenFetchErrorCode( error: unknown ): ConnectionError[ 'code' ] {
+	const data = error && typeof error === 'object' && 'data' in error ? error.data : null;
+	const status = data && typeof data === 'object' && 'status' in data ? data.status : undefined;
+
+	return status === 401 || status === 403 ? 'authentication-failed' : 'unknown-error';
+}
+
+export class WebSocketError extends Error implements ConnectionError {
+	public name = 'WebSocketError';
+
+	constructor(
+		public code: ConnectionError[ 'code' ],
+		message?: string
+	) {
+		super( message );
+	}
 }

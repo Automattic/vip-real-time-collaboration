@@ -116,7 +116,8 @@ add_filter( 'vip_rtc_post_sync_check_permission', function( $result, $post_id ) 
 ## Requirements
 
 - **WordPress**: 6.7 or newer
-- **Gutenberg**: This plugin currently requires a custom Gutenberg build ([latest release](https://github.com/Automattic/vip-go-mu-plugins-ext/tree/trunk/vip-integrations/gutenberg))
+- **PHP**: 8.2 or newer
+- **Gutenberg**: This plugin requires the [Gutenberg plugin](https://github.com/WordPress/gutenberg/releases) (v23.8.0 or newer)
 - **WebSocket server**: A WebSocket server facilitates real-time communication between peers. The [code is included in this repo](./websocket-server) but must be deployed separately.
 
 See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for development setup instructions.
@@ -146,6 +147,21 @@ We will continue to update our [Common Issues](./docs/COMMON_ISSUES.md) doc with
 ```
 Analyze this codebase to identify any components or code segments that may lead to issues as outlined in the [COMMON_ISSUES.md](https://raw.githubusercontent.com/Automattic/vip-real-time-collaboration/refs/heads/trunk/docs/COMMON_ISSUES.md). Provide suggestions for refactoring to ensure compatibility and optimal performance. Look through all files and identify any file that registers custom post meta or implements client-side custom WordPress blocks.
 ```
+
+### Stable Release
+
+While we continue to push the latest version of our work to the VIP Real-Time Collaboration integration, we offer a stable version of the plugins necessary to use RTC on WordPress VIP in the `0.2.1` release of this plugin.
+
+To use this stable release, follow these steps:
+
+1. Deactivate the `VIP Real-Time Collaboration` integration in your environment.
+2. Download the `gutenberg.zip` and `vip-real-time-collaboration.zip` attachments from [`v0.2.1`](https://github.com/Automattic/vip-real-time-collaboration/releases/tag/v0.2.1).
+3. Extract the zip files to your application's `/plugins` directory.
+4. Commit and deploy the code.
+5. Activate the `Gutenberg` and `VIP Real-Time Collaboration` plugins in `wp-admin`.
+6. Reactivate the `VIP Real-Time Collaboration` integration. This is necessary for the infrastructure necessary to run RTC on VIP.
+
+NOTE: We are not able to support this release and it will only be updated for critical security fixes.
 
 ## Development
 

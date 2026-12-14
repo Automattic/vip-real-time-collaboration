@@ -1,13 +1,14 @@
-export const AWARENESS_CURSOR_UPDATE_THROTTLE_IN_MS = 100;
-export const LOCAL_CURSOR_UPDATE_DEBOUNCE_IN_MS = 5;
-
-export const DISCONNECTED_THRESHOLD_IN_MS = 5000;
-export const REMOVAL_DELAY_IN_MS = 5000;
-
 export const WEBSOCKET_PROVIDER_MAX_BACKOFF_IN_MS = 15000;
 export const WEBSOCKET_URL = getVipConfigFromWindow( 'wsUrl' );
 
 export const BLOG_ID = getVipConfigFromWindow( 'blogId' );
+
+export const CONTACT_AJAX = getVipConfigFromWindow( 'contactAjax' );
+export const SUPPORT_EMAIL = getVipConfigFromWindow( 'supportEmail' );
+export const CAPABILITIES: VIPRTCConfig[ 'capabilities' ] =
+	getVipConfigFromWindow( 'capabilities' ) ?? {};
+
+export const ROOM_PRESENCE_HEARTBEAT_KEY = 'vip_rtc_rooms';
 
 // Exporting this as a function allows for easier testing/mocking.
 export function isDevelopment(): boolean {

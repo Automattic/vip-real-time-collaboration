@@ -6,46 +6,118 @@ defined( 'ABSPATH' ) || exit();
 
 final class Settings {
 	private const SETTINGS_PAGE_SLUG = 'vip-real-time-collaboration-settings';
+	private const ENABLED_SETTING_NAME = 'enable-vip-rtc';
 	public const OPTION_NAME = 'vip_real_time_collaboration_settings';
 
-	public function __construct() {
-		add_action( 'admin_init', [ $this, 'register_settings' ] );
-		add_action( 'admin_menu', [ $this, 'add_options_page' ] );
+	public const GUTENBERG_EXPERIMENTS_OPTION_NAME = 'gutenberg-experiments';
+
+	public const GUTENBERG_RTC_EXPERIMENT_NAME = 'gutenberg-real-time-collaboration';
+
+	public static function init(): void {
+		add_action( 'admin_init', [ __CLASS__, 'register_settings' ] );
+		add_action( 'admin_menu', [ __CLASS__, 'add_options_page' ] );
+		add_filter( 'default_option_' . self::GUTENBERG_EXPERIMENTS_OPTION_NAME, [ __CLASS__, 'set_gutenberg_rtc_experiment' ], 99 );
+		add_filter( 'option_' . self::GUTENBERG_EXPERIMENTS_OPTION_NAME, [ __CLASS__, 'set_gutenberg_rtc_experiment' ], 99 );
+		add_filter( 'register_setting_args', [ __CLASS__, 'hide_gutenberg_rtc_experiment' ], 10, 4 );
 	}
 
 	public static function is_vip_rtc_enabled(): bool {
-		/** @var array<string, mixed> */
 		$options = get_option( self::OPTION_NAME, self::get_default_options() );
 
-		return ! empty( $options['enable-vip-rtc'] );
+		if ( ! is_array( $options ) || ! array_key_exists( self::ENABLED_SETTING_NAME, $options ) ) {
+			return true;
+		}
+
+		return ! self::is_disabled_value( $options[ self::ENABLED_SETTING_NAME ] );
+	}
+
+	private static function is_disabled_value( mixed $value ): bool {
+		return false === $value || 0 === $value || '0' === $value;
 	}
 
 	/**
-	 * Get the default options for the plugin.
+	 * Set Gutenberg's real-time collaboration experiment from the plugin setting
+	 * while preserving the state of all other experiments.
 	 *
-	 * @return array The default options.
+	 * @param mixed $experiments The configured Gutenberg experiments.
+	 * @return array<array-key, mixed> The configured experiments with RTC matching the plugin setting.
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via add_filter.
+	 */
+	public static function set_gutenberg_rtc_experiment( mixed $experiments ): array {
+		if ( ! is_array( $experiments ) ) {
+			$experiments = [];
+		}
+
+		$experiments[ self::GUTENBERG_RTC_EXPERIMENT_NAME ] = self::is_vip_rtc_enabled();
+
+		return $experiments;
+	}
+
+	/**
+	 * Remove RTC from Gutenberg's experiments schema so this plugin is the only
+	 * place where the feature can be enabled or disabled.
+	 *
+	 * @param mixed                $args The setting registration arguments.
+	 * @param array<string, mixed> $_defaults The default registration arguments.
+	 * @param string               $option_group The setting group.
+	 * @param string               $option_name The setting name.
+	 * @return mixed The filtered registration arguments.
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via add_filter.
+	 */
+	public static function hide_gutenberg_rtc_experiment( mixed $args, array $_defaults, string $option_group, string $option_name ): mixed {
+		if ( self::GUTENBERG_EXPERIMENTS_OPTION_NAME !== $option_group || self::GUTENBERG_EXPERIMENTS_OPTION_NAME !== $option_name || ! is_array( $args ) ) {
+			return $args;
+		}
+
+		if ( ! isset( $args['show_in_rest'] ) || ! is_array( $args['show_in_rest'] ) ) {
+			return $args;
+		}
+
+		$show_in_rest = $args['show_in_rest'];
+		if ( ! isset( $show_in_rest['schema'] ) || ! is_array( $show_in_rest['schema'] ) ) {
+			return $args;
+		}
+
+		$schema = $show_in_rest['schema'];
+		if ( isset( $schema['properties'] ) && is_array( $schema['properties'] ) ) {
+			unset( $schema['properties'][ self::GUTENBERG_RTC_EXPERIMENT_NAME ] );
+			$show_in_rest['schema'] = $schema;
+			$args['show_in_rest'] = $show_in_rest;
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Get the default plugin settings.
+	 *
+	 * @return array{enable-vip-rtc: bool}
 	 */
 	public static function get_default_options(): array {
-		return [ 'enable-vip-rtc' => true ];
+		return [ self::ENABLED_SETTING_NAME => true ];
 	}
 
 	/**
 	 * Sanitize settings before saving.
+	 * Only an explicit disabled value turns RTC off; invalid input remains enabled.
 	 *
-	 * Converts radio button values ('1' for enabled, '0' for disabled) to boolean.
-	 *
-	 * @param array $input The input values from the form.
-	 * @return array The sanitized settings.
-	 * @psalm-suppress PossiblyUnusedMethod Psalm does not detect usage via add_filter.
+	 * @param mixed $input The submitted settings.
+	 * @return array{enable-vip-rtc: bool}
+	 * @psalm-suppress PossiblyUnusedMethod Psalm does not detect usage via register_setting.
 	 */
-	public static function sanitize_settings( ?array $input = [] ): array {
+	public static function sanitize_settings( mixed $input ): array {
+		$is_enabled = true;
+		if ( is_array( $input ) && array_key_exists( self::ENABLED_SETTING_NAME, $input ) ) {
+			$is_enabled = ! self::is_disabled_value( $input[ self::ENABLED_SETTING_NAME ] );
+		}
+
 		return [
-			'enable-vip-rtc' => isset( $input['enable-vip-rtc'] ) && '1' === $input['enable-vip-rtc'],
+			self::ENABLED_SETTING_NAME => $is_enabled,
 		];
 	}
 
 	/**
-	 * Register the settings for the settings page
+	 * Register the plugin settings.
 	 */
 	public static function register_settings(): void {
 		register_setting(
@@ -58,7 +130,6 @@ final class Settings {
 			]
 		);
 
-		// Add instructions section.
 		add_settings_section(
 			'plugin-settings',
 			'',
@@ -66,19 +137,12 @@ final class Settings {
 			self::SETTINGS_PAGE_SLUG
 		);
 
-		/** @psalm-suppress InvalidArgument */ // WordPress Settings API allows custom args.
 		add_settings_field(
-			'enable-vip-rtc',
+			self::ENABLED_SETTING_NAME,
 			__( 'Real-Time Collaboration', 'vip-real-time-collaboration' ),
-			[ __CLASS__, 'display_settings_radio' ],
+			self::display_settings_radio( ... ),
 			self::SETTINGS_PAGE_SLUG,
-			'plugin-settings',
-			[
-				'field_id' => 'enable-vip-rtc',
-				'enabled_label' => __( 'Enable real-time collaboration', 'vip-real-time-collaboration' ),
-				'disabled_label' => __( 'Disable real-time collaboration', 'vip-real-time-collaboration' ),
-				'description' => __( 'Disable functionality in case of an emergency.', 'vip-real-time-collaboration' ),
-			]
+			'plugin-settings'
 		);
 	}
 
@@ -99,11 +163,11 @@ final class Settings {
 	 * Display the settings page content.
 	 */
 	public static function settings_page_content(): void {
+		$is_enabled = self::is_vip_rtc_enabled();
 		?>
 		<div id="vip-real-time-collaboration-settings-wrapper" class="wrap">
 			<h1><?php esc_html_e( 'VIP Real-Time Collaboration', 'vip-real-time-collaboration' ); ?></h1>
 
-			<h2><?php esc_html_e( 'Plugin Settings', 'vip-real-time-collaboration' ); ?></h2>
 			<form action="options.php" method="post">
 				<?php
 				settings_fields( self::SETTINGS_PAGE_SLUG );
@@ -111,6 +175,14 @@ final class Settings {
 				submit_button();
 				?>
 			</form>
+
+			<?php if ( ! $is_enabled ) : ?>
+				<div class="notice notice-warning inline">
+					<p>
+						<?php esc_html_e( 'Real-time collaboration is disabled in the plugin settings. Re-enable it when it is safe to do so.', 'vip-real-time-collaboration' ); ?>
+					</p>
+				</div>
+			<?php endif; ?>
 
 			<h2><?php esc_html_e( 'Debug Information', 'vip-real-time-collaboration' ); ?></h2>
 			<p>
@@ -127,6 +199,12 @@ final class Settings {
 			</p>
 			<p>
 				<?php
+				/* translators: %s: Gutenberg plugin path */
+				echo esc_html( sprintf( __( 'Gutenberg Path: %s', 'vip-real-time-collaboration' ), self::get_gutenberg_path() ) );
+				?>
+			</p>
+			<p>
+				<?php
 				/* translators: %s: Gutenberg commit hash */
 				echo esc_html( sprintf( __( 'Gutenberg Commit Hash: %s', 'vip-real-time-collaboration' ), self::get_gutenberg_commit_hash() ) );
 				?>
@@ -136,40 +214,36 @@ final class Settings {
 	}
 
 	/**
-	 * Display radio button fields for enabling/disabling a setting.
-	 *
-	 * @param array{field_id: string, enabled_label: string, disabled_label: string, description: string} $args Field configuration.
+	 * Display the enable/disable radio buttons.
 	 */
-	public static function display_settings_radio( array $args ): void {
-		/** @var array<string, mixed> */
-		$options = get_option( self::OPTION_NAME, self::get_default_options() );
-		$value = ! empty( $options[ $args['field_id'] ] );
-		$field_name = self::OPTION_NAME . '[' . $args['field_id'] . ']';
+	public static function display_settings_radio(): void {
+		$is_enabled = self::is_vip_rtc_enabled();
+		$field_name = self::OPTION_NAME . '[' . self::ENABLED_SETTING_NAME . ']';
 		?>
 		<fieldset>
 			<label>
 				<input
 					type="radio"
 					name="<?php echo esc_attr( $field_name ); ?>"
-					id="<?php echo esc_attr( $args['field_id'] . '-enabled' ); ?>"
+					id="<?php echo esc_attr( self::ENABLED_SETTING_NAME . '-enabled' ); ?>"
 					value="1"
-					<?php checked( $value ); ?>
+					<?php checked( $is_enabled ); ?>
 				/>
-				<?php echo esc_html( $args['enabled_label'] ); ?>
+				<?php esc_html_e( 'Enabled (recommended)', 'vip-real-time-collaboration' ); ?>
 			</label>
 			<br />
 			<label>
 				<input
 					type="radio"
 					name="<?php echo esc_attr( $field_name ); ?>"
-					id="<?php echo esc_attr( $args['field_id'] . '-disabled' ); ?>"
+					id="<?php echo esc_attr( self::ENABLED_SETTING_NAME . '-disabled' ); ?>"
 					value="0"
-					<?php checked( $value, false ); ?>
+					<?php checked( $is_enabled, false ); ?>
 				/>
-				<?php echo esc_html( $args['disabled_label'] ); ?>
+				<?php esc_html_e( 'Disabled (emergency fallback)', 'vip-real-time-collaboration' ); ?>
 			</label>
 			<p class="description">
-				<?php echo esc_html( $args['description'] ); ?>
+				<?php esc_html_e( 'Real-time collaboration is enabled by default, allowing multiple users to work together in the editor. Disable only in an emergency.', 'vip-real-time-collaboration' ); ?>
 			</p>
 		</fieldset>
 		<?php
@@ -203,6 +277,30 @@ final class Settings {
 		}
 
 		return self::get_string_constant( 'GUTENBERG_VERSION' );
+	}
+
+	public static function get_gutenberg_path(): string {
+		$function_name = 'gutenberg_pre_init';
+		if ( ! function_exists( $function_name ) ) {
+			return 'Unknown';
+		}
+
+		$reflection = new \ReflectionFunction( $function_name );
+		$file_name = $reflection->getFileName();
+
+		if ( ! is_string( $file_name ) ) {
+			return 'Unknown';
+		}
+
+		$file_name = wp_normalize_path( $file_name );
+		$wp_root = trailingslashit( wp_normalize_path( ABSPATH ) );
+
+		if ( str_starts_with( $file_name, $wp_root ) ) {
+			return substr( $file_name, strlen( $wp_root ) );
+		}
+
+		// Preserve the loaded location for external or symlinked Gutenberg installs.
+		return $file_name;
 	}
 
 	public static function get_gutenberg_commit_hash(): string {
