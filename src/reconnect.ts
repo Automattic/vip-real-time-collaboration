@@ -93,7 +93,7 @@ interface ConnectOptions {
 	onFatalConnectError: ( error: unknown ) => void;
 }
 
-export interface ConnectController {
+interface ConnectController {
 	connect: () => Promise< void >;
 	wakeRetry: () => void;
 	cancelRetry: () => void;
