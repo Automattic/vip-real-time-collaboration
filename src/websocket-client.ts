@@ -662,6 +662,9 @@ export function createWebSocketConnection(
 						previousReconnectFunction();
 					}
 
+					// connect() ignores calls during a backoff wait, so end the wait
+					// to let the pending attempt connect now.
+					connectController.cancelRetry();
 					void connectController.connect().catch( () => {} );
 				};
 			}
