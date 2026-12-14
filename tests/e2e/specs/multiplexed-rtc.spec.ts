@@ -284,7 +284,7 @@ test.describe( 'multiplexed RTC transport', () => {
 		await requestUtils.deleteAllPosts();
 	} );
 
-	test( 'requires explicit room subscription and isolates rejected multiplex rooms from mixed legacy clients', async ( {
+	test( 'requires explicit room subscription and isolates rejected rooms from other rooms and clients', async ( {
 		requestUtils,
 	} ) => {
 		const baseUrl = String( test.info().project.use.baseURL );
@@ -305,7 +305,7 @@ test.describe( 'multiplexed RTC transport', () => {
 		if ( secondUserRequests === undefined ) {
 			throw new Error( 'Second-user request context was not initialized' );
 		}
-		const legacyGrant = await getToken( secondUserRequests, firstPost.id, 'legacy-e2e-client' );
+		const observerGrant = await getToken( secondUserRequests, firstPost.id, 'observer-e2e-client' );
 		const primaryRoom = roomName( firstPost.id );
 		const siblingRoom = roomName( secondPost.id );
 		const cleanups: Array< () => void > = [];
@@ -326,7 +326,8 @@ test.describe( 'multiplexed RTC transport', () => {
 			rawSocket.close();
 
 			// Phase: two multiplexed rooms share one physical socket while a
-			// legacy room-URL client collaborates on the same document.
+			// second user, on a separate physical socket, collaborates on the
+			// same document.
 			TrackingWebSocket.instances = [];
 			const SharedWebSocket = createSharedWebSocketAdapter(
 				wsUrl,
@@ -336,8 +337,8 @@ test.describe( 'multiplexed RTC transport', () => {
 			cleanups.push( () => primaryDoc.destroy() );
 			const siblingDoc = new Yjs.Doc();
 			cleanups.push( () => siblingDoc.destroy() );
-			const legacyDoc = new Yjs.Doc();
-			cleanups.push( () => legacyDoc.destroy() );
+			const observerDoc = new Yjs.Doc();
+			cleanups.push( () => observerDoc.destroy() );
 			const multiplexPrimary = new WebsocketProvider( wsUrl, primaryRoom, primaryDoc, {
 				disableBc: true,
 				params: { auth: primaryGrant },
@@ -350,16 +351,19 @@ test.describe( 'multiplexed RTC transport', () => {
 				WebSocketPolyfill: SharedWebSocket,
 			} );
 			cleanups.push( () => multiplexSibling.destroy() );
-			const legacyProvider = new WebsocketProvider( wsUrl, primaryRoom, legacyDoc, {
+			const observerProvider = new WebsocketProvider( wsUrl, primaryRoom, observerDoc, {
 				disableBc: true,
-				params: { auth: legacyGrant },
-				WebSocketPolyfill: NodeWebSocket as unknown as typeof globalThis.WebSocket,
+				params: { auth: observerGrant },
+				WebSocketPolyfill: createSharedWebSocketAdapter(
+					wsUrl,
+					NodeWebSocket as unknown as typeof globalThis.WebSocket
+				),
 			} );
-			cleanups.push( () => legacyProvider.destroy() );
+			cleanups.push( () => observerProvider.destroy() );
 			await Promise.all( [
 				waitForSynced( multiplexPrimary ),
 				waitForSynced( multiplexSibling ),
-				waitForSynced( legacyProvider ),
+				waitForSynced( observerProvider ),
 			] );
 
 			// Phase: a rejected room closes with 4004 and leaves the shared
@@ -372,7 +376,7 @@ test.describe( 'multiplexed RTC transport', () => {
 			expect( multiplexSibling.ws?.readyState ).toBe( SharedWebSocket.OPEN );
 			primaryDoc.getMap< string >( 'shared' ).set( 'after-rejection', 'still-connected' );
 			await expect
-				.poll( () => legacyDoc.getMap< string >( 'shared' ).get( 'after-rejection' ) )
+				.poll( () => observerDoc.getMap< string >( 'shared' ).get( 'after-rejection' ) )
 				.toBe( 'still-connected' );
 			expect( TrackingWebSocket.instances ).toHaveLength( 1 );
 			const physicalSocket = TrackingWebSocket.instances[ 0 ];

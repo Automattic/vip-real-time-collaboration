@@ -2,12 +2,7 @@ import jwt, { type SignOptions } from 'jsonwebtoken';
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 
-import {
-	isRequestAuthenticated,
-	validateLegacyRoomPath,
-	verifyTokenGrant,
-	type SyncTokenPayload,
-} from './auth';
+import { isRequestAuthenticated, verifyTokenGrant, type SyncTokenPayload } from './auth';
 
 import type { IncomingMessage } from 'node:http';
 
@@ -229,31 +224,5 @@ describe( 'isRequestAuthenticated', () => {
 		const result = isRequestAuthenticated( request, MOCK_JWT_SECRET );
 		assert.strictEqual( result.authenticated, false );
 		assert.strictEqual( result.reason, 'invalid_token' );
-	} );
-} );
-
-describe( 'validateLegacyRoomPath', () => {
-	it( 'accepts exact room paths, including internal slashes and the _ws prefix', () => {
-		const payload = verifyTokenGrant(
-			createValidToken( { room_name: 'site/123/post/456' } ),
-			MOCK_JWT_SECRET
-		);
-
-		assert.strictEqual(
-			validateLegacyRoomPath( createRequest( '/site/123/post/456' ), payload ),
-			true
-		);
-		assert.strictEqual(
-			validateLegacyRoomPath( createRequest( '/_ws/site/123/post/456' ), payload ),
-			true
-		);
-	} );
-
-	it( 'rejects a mismatched or missing legacy room path', () => {
-		const payload = verifyTokenGrant( createValidToken(), MOCK_JWT_SECRET );
-
-		assert.strictEqual( validateLegacyRoomPath( createRequest( '/other-room' ), payload ), false );
-		assert.strictEqual( validateLegacyRoomPath( createRequest( '/' ), payload ), false );
-		assert.strictEqual( validateLegacyRoomPath( createRequest( '/_ws' ), payload ), false );
 	} );
 } );

@@ -1,6 +1,6 @@
 {
   "name": "vip-real-time-collaboration",
-  "version": "0.5.6",
+  "version": "0.6.0",
   "description": "Real-time collaboration plugin for WordPress VIP",
   "main": "build/index.js",
   "keywords": [
@@ -73,7 +73,7 @@
     "@wordpress/private-apis": "1.52.0",
     "@wordpress/scripts": "37.1.0",
     "@wordpress/sync": "1.52.0",
-    "eslint": "10.15.0",
+    "eslint": "10.16.0",
     "fork-ts-checker-webpack-plugin": "9.2.0",
     "husky": "9.1.7",
     "lint-staged": "17.6.0",
@@ -107,6 +107,7 @@
     },
     "isomorphic-git@<1.38.6": "^1.38.6",
     "minimatch@>=7 <11": "^11.0.1",
+    "minimatch@>=11.0.0 <11.0.7": "^11.0.7",
     "qs@<6.16.1": "^6.16.1",
     "rimraf": {
       "glob": "^14.0.2"

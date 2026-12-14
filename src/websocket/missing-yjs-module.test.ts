@@ -25,7 +25,6 @@ describe( 'createWebSocketConnection without a Yjs module', () => {
 
 		let authFetchCount = 0;
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-			multiplexingEnabled: true,
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 			fetchToken: () => {
 				authFetchCount += 1;

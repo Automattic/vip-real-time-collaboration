@@ -12,7 +12,6 @@ import { decodeMessage, encodeMessage, type ProtocolMessage } from './protocol';
 import { RoomWebSocket } from './room-websocket';
 
 import type { SyncTokenPayload } from './auth';
-import type { IncomingMessage } from 'node:http';
 import type { Data } from 'ws';
 
 const JWT_SECRET = 'multiplex-test-secret';
@@ -127,10 +126,8 @@ function createSession( initialPayload: SyncTokenPayload = tokenPayload() ): {
 	setPersistence( new NoopPersistenceProvider() );
 	const physical = new RecordingPhysicalSocket();
 	physicalSockets.add( physical );
-	const request = { url: `/${ initialPayload.room_name }` } as IncomingMessage;
 	const session = new MultiplexSession(
 		physical as unknown as WebSocket,
-		request,
 		initialPayload,
 		JWT_SECRET
 	);
@@ -247,6 +244,33 @@ async function postSyncReplyBytesMetric(): Promise< { count: number; sum: number
 }
 
 describe( 'MultiplexSession', () => {
+	it( 'builds the frame of a room broadcast one time and shares it between sessions', () => {
+		const second = tokenPayload( { user_id: 43, wp_client_id: 'client-2' } );
+		const first = createSession();
+		const other = createSession( second );
+		first.session.start();
+		other.session.start();
+		subscribeBootstrapRoom( first.physical );
+		subscribeBootstrapRoom( other.physical, second );
+		first.physical.sent.splice( 0 );
+		other.physical.sent.splice( 0 );
+
+		// y-websocket-server passes the same payload object to each connection of the room.
+		const payload = new Uint8Array( [ 1, 2, 3 ] );
+		const document = docs.get( 'site-7/post-1' );
+		assert.ok( document );
+		for ( const roomSocket of document.conns.keys() ) {
+			( roomSocket as RoomWebSocket ).send( payload );
+		}
+
+		assert.strictEqual( first.physical.sent.length, 1 );
+		assert.strictEqual( first.physical.sent[ 0 ], other.physical.sent[ 0 ] );
+		const [ broadcast ] = decoded( other.physical );
+		assertDataMessage( broadcast );
+		assert.strictEqual( broadcast.room, 'site-7/post-1' );
+		assert.deepStrictEqual( Array.from( broadcast.payload ), [ 1, 2, 3 ] );
+	} );
+
 	it( 'closes an empty physical socket on the first heartbeat tick', async t => {
 		t.mock.timers.enable( { apis: [ 'setInterval' ] } );
 		const { physical, session } = createSession();
@@ -444,6 +468,27 @@ describe( 'MultiplexSession', () => {
 		assert.deepStrictEqual( messages[ 0 ], { type: 'subscribed', room: 'site-7/post-2' } );
 		assertDataMessage( messages[ 1 ] );
 		assert.strictEqual( messages[ 1 ].room, 'site-7/post-2' );
+		physical.close();
+	} );
+
+	it( 'serves a collection room from a document that only the server writes', () => {
+		const room = 'site-7/taxonomy/category-collection';
+		const { physical, session } = createSession();
+		session.start();
+
+		physical.receive( { type: 'subscribe', room, grant: grant( { room_name: room } ) } );
+
+		// The server does not send sync step 1, and y-websocket-server has no document.
+		assert.deepStrictEqual( decoded( physical ), [ { type: 'subscribed', room } ] );
+		assert.strictEqual( docs.has( room ), false );
+
+		// Sync step 1 with an empty state vector.
+		physical.receive( { type: 'data', room, payload: Uint8Array.of( 0, 0, 1, 0 ) } );
+
+		const reply = decoded( physical )[ 1 ];
+		assertDataMessage( reply );
+		assert.strictEqual( reply.room, room );
+		assert.deepStrictEqual( Array.from( reply.payload.subarray( 0, 2 ) ), [ 0, 1 ] );
 		physical.close();
 	} );
 
