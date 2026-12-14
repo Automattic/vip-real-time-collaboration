@@ -36,7 +36,8 @@ export function setupRoomPresence(
 	objectType: string,
 	objectId: string | null
 ): () => void {
-	const postId = objectType.startsWith( 'postType/' ) ? parseInt( objectId ?? '', 10 ) : 0;
+	const postId =
+		objectType.startsWith( 'postType/' ) && objectId !== null ? parseInt( objectId, 10 ) : 0;
 
 	if ( postId <= 0 ) {
 		return () => {};

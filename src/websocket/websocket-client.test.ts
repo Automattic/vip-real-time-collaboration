@@ -84,7 +84,7 @@ async function createProvider(
 
 async function createProviderFromCreator(
 	providerCreator: ProviderCreator,
-	objectId: string
+	objectId: string | null
 ): Promise< ProviderContext > {
 	const doc = new Yjs.Doc();
 	const awareness = new Awareness( doc );
@@ -521,14 +521,21 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		};
 		assert.deepStrictEqual( sendHeartbeat(), {} );
 
-		// The room is not connected until the server acknowledges it.
-		const context = await createProvider();
+		// The rooms are not connected until the server acknowledges them.
+		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+			fetchToken: () => Promise.resolve( 'grant' ),
+		} );
+		const context = await createProviderFromCreator( providerCreator, '123' );
+		// A collection room has no post ID, so the heartbeat never reports it.
+		await createProviderFromCreator( providerCreator, null );
 		const physical = FakePhysicalWebSocket.instances[ 0 ];
 		assert.ok( physical );
 		physical.emitOpen();
 		assert.deepStrictEqual( sendHeartbeat(), {} );
 
 		acknowledgeInitialRoom( physical );
+		acknowledgeRoom( physical, 'site-1/postType/page-collection' );
 		assert.deepStrictEqual( sendHeartbeat(), { vip_rtc_rooms: [ 123 ] } );
 
 		destroyProvider( context );
