@@ -11,8 +11,8 @@ import type { WebsocketProvider } from 'y-websocket';
 const openRooms = new Map< number, WebsocketProvider >();
 
 function addToHeartbeat( data: Record< string, unknown > ) {
-	const postIds = Array.from( openRooms, ( [ id, { wsconnected } ] ) => [ id, wsconnected ] )
-		.filter( ( [ _id, isConnected ] ) => isConnected )
+	const postIds = [ ...openRooms ]
+		.filter( ( [ _id, provider ] ) => provider.wsconnected )
 		.map( ( [ id ] ) => id );
 
 	if ( postIds.length > 0 ) {
