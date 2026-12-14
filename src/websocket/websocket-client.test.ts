@@ -750,12 +750,13 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		await Promise.resolve();
 		await Promise.resolve();
 
-		// A room closed right after its sync keeps backing off.
+		// A room closed before it stays synced for 2s keeps backing off.
 		const third = FakePhysicalWebSocket.instances[ 2 ];
 		assert.ok( third );
 		third.emitOpen();
 		acknowledgeInitialRoom( third );
 		emitServerSyncStep2( third, context.doc );
+		t.mock.timers.tick( 1999 );
 		third.emitClose( 1011 );
 		const statusAfterQuickClose = lastStatus( context.statuses );
 		assert.strictEqual( statusAfterQuickClose.status, 'disconnected' );

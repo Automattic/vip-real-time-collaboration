@@ -95,7 +95,7 @@ const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
  * The close handler compares wall-clock times, because background tabs
  * throttle timers.
  */
-const CONNECTION_STABLE_RESET_DELAY_MS = 2000;
+const MIN_STABLE_SYNC_MS = 2000;
 
 /**
  * Minimum elapsed retry wait before returning to the tab can wake it early.
@@ -519,7 +519,7 @@ export function createWebSocketConnection(
 				const closeScope = getWebSocketCloseScope( event );
 				const closePolicy = getWebSocketClosePolicy( closeScope, closeCode, roomLimitExceeded );
 				hasConnectionError = true;
-				if ( syncedAt !== null && Date.now() - syncedAt >= CONNECTION_STABLE_RESET_DELAY_MS ) {
+				if ( syncedAt !== null && Date.now() - syncedAt >= MIN_STABLE_SYNC_MS ) {
 					retryState.attempts = 1;
 				}
 				syncedAt = null;
