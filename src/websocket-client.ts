@@ -7,8 +7,6 @@ import { setupBackgroundAwarenessRenewal } from '@/background-awareness';
 import {
 	BACKGROUND_RETRIES_FAILED_THRESHOLD,
 	createConnect,
-	defaultWaitBeforeRetry,
-	fetchAuthToken,
 	getBackoffDelayInMs,
 	MAX_RECONNECT_JITTER,
 } from '@/reconnect';
@@ -63,8 +61,6 @@ export function createWebSocketConnection(
 	serverUrl: string,
 	dependencies: WebSocketConnectionDependencies = {}
 ): ProviderCreator {
-	const fetchToken = dependencies.fetchToken ?? fetchAuthToken;
-	const waitBeforeRetry = dependencies.waitBeforeRetry ?? defaultWaitBeforeRetry;
 	// One jitter for every room on this page. See `MAX_RECONNECT_JITTER`.
 	const reconnectJitter = Math.random() * MAX_RECONNECT_JITTER;
 	const providerOptions: WebsocketProviderOptions = {
@@ -283,8 +279,8 @@ export function createWebSocketConnection(
 				syncObjectId: objectId ?? 'collection',
 				retryState,
 				reconnectJitter,
-				fetchToken,
-				waitBeforeRetry,
+				fetchToken: dependencies.fetchToken,
+				waitBeforeRetry: dependencies.waitBeforeRetry,
 				onTokenFetchFailure: handleTokenFetchFailure,
 				onFatalConnectError: error => {
 					logger.critical( 'Fatal WebSocket connection failure', { error } );

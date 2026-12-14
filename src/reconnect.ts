@@ -20,10 +20,7 @@ const logger = new Logger( 'websocket-client' );
 /**
  * Fetch a fresh authentication token from the REST API.
  */
-export async function fetchAuthToken(
-	syncObjectType: string,
-	syncObjectId: string
-): Promise< string > {
+async function fetchAuthToken( syncObjectType: string, syncObjectId: string ): Promise< string > {
 	const data = await apiFetch< { token: string } >( {
 		path: '/vip-rtc/v1/websocket/auth',
 		method: 'POST',
@@ -54,7 +51,7 @@ export const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
  */
 const MIN_VISIBLE_RETRY_GAP_MS = 2000;
 
-export function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
+function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
 	return new Promise( resolve => {
 		const finish = (): void => {
 			clearTimeout( timerId );
@@ -87,8 +84,8 @@ interface ConnectOptions {
 	syncObjectId: string;
 	retryState: { attempts: number; eligible: boolean };
 	reconnectJitter: number;
-	fetchToken: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
+	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
+	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
 	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
@@ -110,8 +107,8 @@ export function createConnect( {
 	syncObjectId,
 	retryState,
 	reconnectJitter,
-	fetchToken,
-	waitBeforeRetry,
+	fetchToken = fetchAuthToken,
+	waitBeforeRetry = defaultWaitBeforeRetry,
 	onTokenFetchFailure,
 	onFatalConnectError,
 }: ConnectOptions ): ConnectController {
