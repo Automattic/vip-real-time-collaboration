@@ -1,3 +1,4 @@
+import { doAction } from '@wordpress/hooks';
 import * as encoding from 'lib0/encoding';
 import assert from 'node:assert';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
@@ -83,7 +84,7 @@ async function createProvider(
 
 async function createProviderFromCreator(
 	providerCreator: ProviderCreator,
-	objectId: string
+	objectId: string | null
 ): Promise< ProviderContext > {
 	const doc = new Yjs.Doc();
 	const awareness = new Awareness( doc );
@@ -510,6 +511,35 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		assert.ok( firstMessage.type === 'data' && firstMessage.payload.length > 0 );
 
 		destroyProvider( context );
+	} );
+
+	it( 'reports only connected post rooms on the heartbeat', async () => {
+		const sendHeartbeat = (): Record< string, unknown > => {
+			const data: Record< string, unknown > = {};
+			doAction( 'heartbeat.send', data );
+			return data;
+		};
+		assert.deepStrictEqual( sendHeartbeat(), {} );
+
+		// The rooms are not connected until the server acknowledges them.
+		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+			fetchToken: () => Promise.resolve( 'grant' ),
+		} );
+		const context = await createProviderFromCreator( providerCreator, '123' );
+		// A collection room has no post ID, so the heartbeat never reports it.
+		await createProviderFromCreator( providerCreator, null );
+		const physical = FakePhysicalWebSocket.instances[ 0 ];
+		assert.ok( physical );
+		physical.emitOpen();
+		assert.deepStrictEqual( sendHeartbeat(), {} );
+
+		acknowledgeInitialRoom( physical );
+		acknowledgeRoom( physical, 'site-1/postType/page-collection' );
+		assert.deepStrictEqual( sendHeartbeat(), { vip_rtc_rooms: [ 123 ] } );
+
+		destroyProvider( context );
+		assert.deepStrictEqual( sendHeartbeat(), {} );
 	} );
 
 	it( 'keeps the collaborator-limit error on retry until the server syncs', async () => {
