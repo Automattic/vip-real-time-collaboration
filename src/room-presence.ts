@@ -28,7 +28,7 @@ addAction( 'heartbeat.send', 'vip-rtc/room-presence', addToHeartbeat );
  *
  * @param {WebsocketProvider} provider   The room's provider.
  * @param {string}            objectType The room's object type.
- * @param {string}            objectId   The room's object ID.
+ * @param {string | null}     objectId   The room's object ID, or null for a collection room.
  * @return {() => void} Cleanup function.
  */
 export function setupRoomPresence(
