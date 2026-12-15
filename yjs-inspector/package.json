@@ -76,6 +76,7 @@
     "@blocksuite/global": {
       "zod": "$zod"
     },
-    "minimatch@>=7 <11": "^11.0.1"
+    "minimatch@>=7 <11": "^11.0.8",
+    "cross-spawn": "^7.1.0"
   }
 }
