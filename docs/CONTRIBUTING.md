@@ -58,13 +58,28 @@ If you use a different development environment, ensure these variables are set a
 - **src/**: TypeScript source files for the websocket client
 - **tests/**: Tests for validating the plugin's functionalities
 - **websocket-server/**: A development Node.js WebSocket server
-- **yjs-inspector/**: Development tool for inspecting Yjs document state
 
 ## Debugging
 
-### Yjs Inspector
+### Export a live Yjs document
 
-The development environment includes a Yjs Inspector tool for debugging collaborative document state. `npm run dev` starts it at `http://localhost:5173/`. Load a Yjs document file there to inspect its state. The inspector cannot connect to the VIP WebSocket server, because it does not support the multiplexed transport (see [System Architecture](SYSTEM_ARCHITECTURE.md), section 5.5).
+Run `npm run dev` and open the post in the collaborative editor. In the browser's developer console, list the rooms open in this tab:
+
+```js
+const rooms = window.VIP_RTC.debug.documents;
+Array.from( rooms.keys() );
+```
+
+Select the room for your post. For example, page 123 on site 1 uses `site-1/postType/page-123`. A room ending in `-collection` holds collection data. In Chrome DevTools, copy the current document as JSON:
+
+```js
+const room = rooms.get( 'site-1/postType/page-123' );
+copy( JSON.stringify( room, null, 2 ) );
+```
+
+Paste the result into a local JSON file for the agent. It includes edits in this tab that have not yet been saved to WordPress. Review the post content before sharing the file.
+
+For the full Yjs data, run `copy( room.toUpdate().toBase64() )`. Decode the copied Base64 string into bytes and pass them to `Y.applyUpdate( new Y.Doc(), bytes )` to restore the document.
 
 ## Guidelines
 

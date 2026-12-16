@@ -18,7 +18,7 @@ import { WebSocketError } from '@/utilities/error';
 import { Logger } from '@/utilities/logger';
 import { SyncConnectionStatusEmitter } from '@/utilities/sync-event-emitter';
 import { getWebSocketClosePolicy, getWebSocketCloseScope } from '@/websocket-close-policy';
-import { isYjsModuleSet, setYjsModule } from '@/yjs-shim';
+import { encodeStateAsUpdate, isYjsModuleSet, setYjsModule } from '@/yjs-shim';
 
 import type {
 	ConnectionError,
@@ -252,6 +252,7 @@ export function createWebSocketConnection(
 			}
 
 			let disposed = false;
+			let unregisterDebugDocument: ( () => void ) | undefined;
 			const disposeProvider = (): void => {
 				if ( disposed ) {
 					return;
@@ -265,6 +266,7 @@ export function createWebSocketConnection(
 				cleanupRoomClientLimit();
 				cleanupRoomPresence();
 				cleanupBackgroundAwareness();
+				unregisterDebugDocument?.();
 				provider.off( 'connection-close', handleConnectionClose );
 				provider.off( 'status', handleStatus );
 				provider.off( 'sync', handleSync );
@@ -290,6 +292,21 @@ export function createWebSocketConnection(
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {
+				const documents = ( window.VIP_RTC.debug.documents ??= new Map() );
+				const debugDocument = {
+					toJSON: () =>
+						Object.fromEntries(
+							Array.from( ydoc.share, ( [ name, type ] ) => [ name, type.toJSON() ] )
+						),
+					toUpdate: () => encodeStateAsUpdate( ydoc ),
+				};
+				documents.set( roomName, debugDocument );
+				unregisterDebugDocument = () => {
+					if ( documents.get( roomName ) === debugDocument ) {
+						documents.delete( roomName );
+					}
+				};
+
 				// Because there are multiple providers, disconnectWebSocket() and
 				// reconnectWebSocket() will be overridden by the last entity or collection
 				// provider created. Call the previous function if present.

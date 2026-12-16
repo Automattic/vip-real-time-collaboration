@@ -165,6 +165,39 @@ function lastStatus( statuses: ConnectionStatus[] ): ConnectionStatus {
 }
 
 describe( 'createWebSocketConnection multiplex lifecycle', () => {
+	it( 'exports the active development room as JSON and a restorable Yjs update', async t => {
+		const originalEnv = process.env;
+		process.env = { ...originalEnv, NODE_ENV: 'development' };
+		t.after( () => {
+			process.env = originalEnv;
+		} );
+		const debug: VIPRTCConfig[ 'debug' ] = {};
+		Object.defineProperty( globalThis, 'window', {
+			configurable: true,
+			value: { VIP_RTC: { debug } },
+		} );
+		t.after( () => Reflect.deleteProperty( globalThis, 'window' ) );
+
+		const previous = await createProvider();
+		const current = await createProvider();
+		destroyProvider( previous );
+
+		const room = debug.documents?.get( 'site-1/postType/page-123' );
+		assert.ok( room );
+		const title = new Yjs.Text( 'Unsaved title' );
+		current.doc.getMap( 'document' ).set( 'title', title );
+		const expected = { title: 'Unsaved title' };
+		assert.deepStrictEqual( JSON.parse( JSON.stringify( room ) ), { document: expected } );
+
+		const restored = new Yjs.Doc();
+		Yjs.applyUpdate( restored, room.toUpdate() );
+		assert.deepStrictEqual( restored.getMap( 'document' ).toJSON(), expected );
+		restored.destroy();
+
+		destroyProvider( current );
+		assert.strictEqual( debug.documents?.size, 0 );
+	} );
+
 	it( 'returns the provider while transient token outages retry with exponential backoff', async () => {
 		mock.method( console, 'log', () => {} );
 		const backoffDelays: number[] = [];
