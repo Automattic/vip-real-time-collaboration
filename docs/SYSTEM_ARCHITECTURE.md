@@ -228,13 +228,7 @@ Room failures stay scoped to the room: a `4004` or `4005` close stops or retries
 
 ## 6. Development Tools
 
-### 6.1 Y.js Inspector (`yjs-inspector/`)
-
-- Visual debugging tool for Y.js documents
-- Connection monitoring and state inspection
-- Development and testing support
-
-### 6.2 Build System
+### 6.1 Build System
 
 - **Webpack**: Asset compilation and bundling
 - **TypeScript**: Type-safe development

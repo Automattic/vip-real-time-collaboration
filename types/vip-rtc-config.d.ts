@@ -18,6 +18,10 @@ interface VIPRTCConfig {
 
 	// Debugging utilities that are only available in development mode.
 	debug: {
+		documents?: Map<
+			string,
+			{ toJSON: () => Record< string, unknown >; toUpdate: () => Uint8Array }
+		>;
 		disconnectWebSocket?: () => void;
 		reconnectWebSocket?: () => void;
 	};
