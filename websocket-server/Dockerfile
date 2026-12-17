@@ -6,7 +6,7 @@ WORKDIR /tmp/websocket-server
 
 ADD . /tmp/websocket-server
 
-RUN npm install && \
+RUN npm ci && \
 	npm run build
 
 FROM ${BASE_IMAGE}
@@ -14,8 +14,8 @@ FROM ${BASE_IMAGE}
 WORKDIR /app
 
 COPY --from=build /tmp/websocket-server/dist/ /app/
-COPY --from=build /tmp/websocket-server/package.json /app/package.json
+COPY --from=build /tmp/websocket-server/package.json /tmp/websocket-server/package-lock.json /app/
 
-RUN npm install --production
+RUN npm ci --omit=dev
 
 CMD ["node", "index.js"]
