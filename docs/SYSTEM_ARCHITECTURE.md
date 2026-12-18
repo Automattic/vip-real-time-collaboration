@@ -108,7 +108,7 @@ graph TB
 - JWT authentication and connection security
 - Metrics collection and real-time message routing
 
-Server failures produce one JSON record per line on stderr. Filter on `rtc_service: vip-rtc-websocket-server` and `rtc_level: error` or `rtc_level: fatal`. Other services can send the same field names, so also filter on a source field that the log collector sets and a sender cannot change. Every field name starts with `rtc_`. Each record includes an event name, process ID, and error message and stack when available.
+Server failures produce one JSON record per line on stderr. Filter on `rtc_level: error` or `rtc_level: fatal`. Other services can send the same field names, so also filter on a source field that the log collector sets and a sender cannot change. Every field name starts with `rtc_`. Each record includes an event name, process ID, and error message and stack when available.
 
 HTTP and metrics server error events use `error`. The WebSocket server runs in `noServer` mode and emits no `error` events of its own. Uncaught exceptions and fatal unhandled promise rejections use `fatal`. The logging hooks preserve Node's error handling and exit behavior. An unhandled server error can produce an `error` record followed by a `fatal` record and Node's default crash output. Routine client failures do not produce these records; existing connection metrics remain available.
 

@@ -38,7 +38,6 @@ export function logServerError(
 			2,
 			JSON.stringify( {
 				rtc_level: level,
-				rtc_service: 'vip-rtc-websocket-server',
 				rtc_event: event,
 				rtc_pid: process.pid,
 				...context,

@@ -886,7 +886,6 @@ describe( 'MultiplexSession', () => {
 
 		const record = {
 			rtc_level: 'warn',
-			rtc_service: 'vip-rtc-websocket-server',
 			rtc_event: 'slow_message',
 			rtc_pid: process.pid,
 			rtc_room: room,

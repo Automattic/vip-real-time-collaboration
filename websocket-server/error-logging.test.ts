@@ -66,7 +66,6 @@ for ( const [ origin, code ] of [
 		assert.equal( records.length, 1 );
 		assert.deepEqual( Object.keys( records[ 0 ] ?? {} ), [
 			'rtc_level',
-			'rtc_service',
 			'rtc_event',
 			'rtc_pid',
 			'rtc_error',

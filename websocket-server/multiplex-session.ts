@@ -70,7 +70,6 @@ function logSlowMessage( details: Record< `rtc_${ string }`, number | string > )
 	console.warn(
 		JSON.stringify( {
 			rtc_level: 'warn',
-			rtc_service: 'vip-rtc-websocket-server',
 			rtc_event: 'slow_message',
 			rtc_pid: process.pid,
 			...details,
