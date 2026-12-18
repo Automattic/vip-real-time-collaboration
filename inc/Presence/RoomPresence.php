@@ -134,6 +134,8 @@ final class RoomPresence {
 
 	/**
 	 * Replace the user's row(s) with one stamped now.
+	 *
+	 * @param positive-int $post_id Post ID.
 	 */
 	private static function stamp( int $post_id, int $user_id ): void {
 		$value = $user_id . ':' . time();
@@ -164,6 +166,8 @@ final class RoomPresence {
 
 	/**
 	 * Delete one row by its exact value.
+	 *
+	 * @param positive-int $post_id Post ID.
 	 */
 	private static function delete( int $post_id, mixed $value ): void {
 		if ( is_string( $value ) ) {
