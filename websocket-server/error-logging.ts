@@ -36,7 +36,6 @@ export function logServerError(
 		writeSync(
 			2,
 			JSON.stringify( {
-				timestamp: new Date().toISOString(),
 				level,
 				service: 'vip-rtc-websocket-server',
 				event,

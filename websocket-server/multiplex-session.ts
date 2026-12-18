@@ -68,7 +68,6 @@ function logSlowMessage( details: Record< string, number | string > ): void {
 	// eslint-disable-next-line no-console
 	console.warn(
 		JSON.stringify( {
-			timestamp: new Date().toISOString(),
 			level: 'warn',
 			service: 'vip-rtc-websocket-server',
 			event: 'slow_message',

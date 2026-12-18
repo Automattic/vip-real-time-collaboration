@@ -319,7 +319,7 @@ interface WorkerLogRecord {
 
 function parseLogRecords( lines: string[] ): WorkerLogRecord[] {
 	return lines
-		.filter( line => line.startsWith( '{"timestamp":' ) )
+		.filter( line => line.startsWith( '{"' ) )
 		.map( line => JSON.parse( line ) as WorkerLogRecord );
 }
 

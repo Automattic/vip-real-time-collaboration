@@ -44,7 +44,7 @@ function crashProcess( code: string ): LogRecord[] {
 	assert.equal( child.signal, null );
 	return child.stderr
 		.split( '\n' )
-		.filter( line => line.startsWith( '{"timestamp":' ) )
+		.filter( line => line.startsWith( '{"' ) )
 		.map( line => JSON.parse( line ) as LogRecord );
 }
 
@@ -64,6 +64,13 @@ for ( const [ origin, code ] of [
 			${ code }
 		` );
 		assert.equal( records.length, 1 );
+		assert.deepEqual( Object.keys( records[ 0 ] ?? {} ), [
+			'level',
+			'service',
+			'event',
+			'pid',
+			'error',
+		] );
 		assert.equal( records[ 0 ]?.level, 'fatal' );
 		assert.equal( records[ 0 ]?.event, origin );
 		assert.equal( records[ 0 ]?.error.message, 'fatal test failure' );

@@ -898,7 +898,7 @@ describe( 'MultiplexSession', () => {
 			call => JSON.parse( String( call.arguments[ 0 ] ) ) as Record< string, unknown >
 		);
 		assert.deepStrictEqual(
-			records.map( ( { timestamp, pid, ...fields } ) => fields ),
+			records.map( ( { pid, ...fields } ) => fields ),
 			[
 				{ ...record, suppressed: 0 },
 				{ ...record, suppressed: 1 },
