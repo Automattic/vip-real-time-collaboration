@@ -58,22 +58,23 @@ function toUint8Array( data: RawData ): Uint8Array {
 }
 
 /** Log a message that blocked the event loop, at most once per interval. */
-function logSlowMessage( details: Record< string, number | string > ): void {
+function logSlowMessage( details: Record< `rtc_${ string }`, number | string > ): void {
 	const now = performance.now();
 	if ( now < nextSlowMessageLogTime ) {
 		suppressedSlowMessages += 1;
 		return;
 	}
 	nextSlowMessageLogTime = now + SLOW_MESSAGE_LOG_INTERVAL_MS;
+	// The prefix keeps these field names apart from the fields of other services in a shared log store.
 	// eslint-disable-next-line no-console
 	console.warn(
 		JSON.stringify( {
-			level: 'warn',
-			service: 'vip-rtc-websocket-server',
-			event: 'slow_message',
-			pid: process.pid,
+			rtc_level: 'warn',
+			rtc_service: 'vip-rtc-websocket-server',
+			rtc_event: 'slow_message',
+			rtc_pid: process.pid,
 			...details,
-			suppressed: suppressedSlowMessages,
+			rtc_suppressed: suppressedSlowMessages,
 		} )
 	);
 	suppressedSlowMessages = 0;
@@ -92,11 +93,11 @@ function createMessageRecorder(
 		// The metric cannot name the room, so log slow messages with their room.
 		if ( durationSeconds >= SLOW_MESSAGE_SECONDS ) {
 			logSlowMessage( {
-				room,
-				type,
-				bytes: byteLength,
-				duration_ms: Math.round( durationSeconds * 1000 ),
-				room_connections: roomConnections,
+				rtc_room: room,
+				rtc_type: type,
+				rtc_bytes: byteLength,
+				rtc_duration_ms: Math.round( durationSeconds * 1000 ),
+				rtc_room_connections: roomConnections,
 			} );
 		}
 	};

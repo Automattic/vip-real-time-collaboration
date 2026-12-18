@@ -305,9 +305,9 @@ class RoomWorker {
 		this.failureTimes = this.failureTimes.filter( time => now - time < this.options.restartWindow );
 		this.failureTimes.push( now );
 		logServerError( 'error', event, error, {
-			worker: this.label,
-			failures: this.failureTimes.length,
-			lost_room_connections: lostConnections.length,
+			rtc_worker: this.label,
+			rtc_failures: this.failureTimes.length,
+			rtc_lost_room_connections: lostConnections.length,
 		} );
 		restartCounter.inc( {
 			worker: this.label,

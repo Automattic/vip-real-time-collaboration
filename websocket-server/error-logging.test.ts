@@ -13,9 +13,9 @@ import { createRtcServer } from './server';
 import type { EventEmitter } from 'node:events';
 
 interface LogRecord {
-	level: string;
-	event: string;
-	error: { message: string; stack: string };
+	rtc_level: string;
+	rtc_event: string;
+	rtc_error: { message: string; stack: string };
 }
 
 function captureLogs(): string[] {
@@ -65,16 +65,16 @@ for ( const [ origin, code ] of [
 		` );
 		assert.equal( records.length, 1 );
 		assert.deepEqual( Object.keys( records[ 0 ] ?? {} ), [
-			'level',
-			'service',
-			'event',
-			'pid',
-			'error',
+			'rtc_level',
+			'rtc_service',
+			'rtc_event',
+			'rtc_pid',
+			'rtc_error',
 		] );
-		assert.equal( records[ 0 ]?.level, 'fatal' );
-		assert.equal( records[ 0 ]?.event, origin );
-		assert.equal( records[ 0 ]?.error.message, 'fatal test failure' );
-		assert.match( records[ 0 ]?.error.stack ?? '', /Error: fatal test failure/ );
+		assert.equal( records[ 0 ]?.rtc_level, 'fatal' );
+		assert.equal( records[ 0 ]?.rtc_event, origin );
+		assert.equal( records[ 0 ]?.rtc_error.message, 'fatal test failure' );
+		assert.match( records[ 0 ]?.rtc_error.stack ?? '', /Error: fatal test failure/ );
 	} );
 }
 
@@ -91,13 +91,13 @@ it( 'logs a real startup bind failure through the entry point and still exits', 
 		});
 	` );
 	assert.deepEqual(
-		records.map( record => [ record.level, record.event ] ),
+		records.map( record => [ record.rtc_level, record.rtc_event ] ),
 		[
 			[ 'error', 'http_server_error' ],
 			[ 'fatal', 'uncaughtException' ],
 		]
 	);
-	assert.match( records[ 0 ]?.error.message ?? '', /EADDRINUSE/ );
+	assert.match( records[ 0 ]?.rtc_error.message ?? '', /EADDRINUSE/ );
 } );
 
 it( 'logs errors from each HTTP server without consuming the error event', () => {
@@ -113,7 +113,7 @@ it( 'logs errors from each HTTP server without consuming the error event', () =>
 			);
 		}
 		assert.deepEqual(
-			lines.map( line => ( JSON.parse( line ) as LogRecord ).event ),
+			lines.map( line => ( JSON.parse( line ) as LogRecord ).rtc_event ),
 			[ 'http_server_error', 'metrics_server_error' ]
 		);
 	} finally {
@@ -149,7 +149,7 @@ it( 'writes through fs.writeSync so that tests can intercept the named import', 
 	assert.equal( write.mock.callCount(), 1 );
 	const [ fd, line ] = write.mock.calls[ 0 ]?.arguments ?? [];
 	assert.equal( fd, 2 );
-	assert.equal( ( JSON.parse( String( line ) ) as LogRecord ).error.message, 'mock proof' );
+	assert.equal( ( JSON.parse( String( line ) ) as LogRecord ).rtc_error.message, 'mock proof' );
 } );
 
 it( 'does not replace the original failure when stderr is unavailable', () => {
