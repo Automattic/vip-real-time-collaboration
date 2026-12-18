@@ -2,7 +2,6 @@ import type {
 	ConnectionStatus as WordPressConnectionStatus,
 	ProviderCreatorOptions as WordPressProviderCreatorOptions,
 } from '@wordpress/sync';
-import type * as YjsModule from 'yjs';
 
 type ConnectedStatus = Exclude< WordPressConnectionStatus, { status: 'disconnected' } >;
 type DisconnectedStatus = Extract< WordPressConnectionStatus, { status: 'disconnected' } >;
@@ -47,14 +46,11 @@ export interface ProviderCreatorResult {
 }
 
 /**
- * WordPress's provider creator options widened with the `Y` option added in
- * WordPress/gutenberg#81999. Newer Gutenberg versions pass the editor's Yjs
- * module here. Older versions expose it as the `wp.sync.Y` global instead, so
- * the option stays optional. This local widening can be removed once the
- * installed `@wordpress/sync` types include `Y`.
+ * Older Gutenberg versions expose the editor's Yjs module as `wp.sync.Y`
+ * and omit the `Y` provider option.
  */
-export type ProviderCreatorOptions = WordPressProviderCreatorOptions & {
-	Y?: typeof YjsModule;
+export type ProviderCreatorOptions = Omit< WordPressProviderCreatorOptions, 'Y' > & {
+	Y?: WordPressProviderCreatorOptions[ 'Y' ];
 };
 
 export type ProviderCreator = (
