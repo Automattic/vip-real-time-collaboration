@@ -12,6 +12,7 @@ final class RoomPresenceTest extends TestCase {
 	private int $post_id;
 	private int $editor_id;
 
+	#[\Override]
 	public function set_up(): void {
 		parent::set_up();
 
@@ -42,6 +43,7 @@ final class RoomPresenceTest extends TestCase {
 
 		$rows = $this->rows();
 		self::assertCount( 1, $rows );
+		self::assertIsString( $rows[0] );
 		self::assertMatchesRegularExpression( '/^' . $this->editor_id . ':\d+$/', $rows[0] );
 		self::assertEqualsWithDelta( time(), (int) explode( ':', $rows[0] )[1], 2 );
 	}
@@ -215,6 +217,6 @@ final class RoomPresenceTest extends TestCase {
 	 * @return list<mixed>
 	 */
 	private function rows(): array {
-		return array_values( (array) get_post_meta( $this->post_id, RoomPresence::META_KEY, false ) );
+		return (array) get_post_meta( $this->post_id, RoomPresence::META_KEY, false );
 	}
 }

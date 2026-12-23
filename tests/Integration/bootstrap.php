@@ -14,6 +14,7 @@ if ( ! $_tests_dir ) {
 
 // Check that tests are installed.
 if ( ! file_exists( "{$_tests_dir}/includes/functions.php" ) ) {
+	/** @psalm-suppress TaintedHtml, TaintedTextWithQuotes -- CLI output; the path comes from the test environment. */
 	// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 	echo "Could not find {$_tests_dir}/includes/functions.php. Please run bin/install-wp-tests.sh." . PHP_EOL;
 	exit( 1 );
@@ -26,7 +27,7 @@ if ( false !== $_phpunit_polyfills_path ) {
 }
 
 // Give access to required functions/classes.
-/** @psalm-suppress UnresolvableInclude */
+/** @psalm-suppress UnresolvableInclude, TaintedInclude -- The path comes from the test environment. */
 require_once "{$_tests_dir}/includes/functions.php";
 require_once __DIR__ . '/../../vendor/yoast/wp-test-utils/src/WPIntegration/bootstrap-functions.php';
 
@@ -40,5 +41,5 @@ tests_add_filter( 'muplugins_loaded', function (): void {
 } );
 
 // Start up the WP testing environment.
-/** @psalm-suppress UnresolvableInclude */
+/** @psalm-suppress UnresolvableInclude, TaintedInclude -- The path comes from the test environment. */
 require "{$_tests_dir}/includes/bootstrap.php";
