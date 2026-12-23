@@ -35,21 +35,32 @@
 				<directory name="tests/Mocks/" />
 			</errorLevel>
 		</ClassMustBeFinal>
+		<!--
+			The PHPUnit plugin bundled in psalm.phar marks PHPUnit's TestCase as
+			CLI-only, but does not recognize the test classes that extend it.
+		-->
+		<CliOnlyCall>
+			<errorLevel type="suppress">
+				<directory name="tests/" />
+			</errorLevel>
+		</CliOnlyCall>
+		<!-- The WordPress stubs use PHPStan type syntax that Psalm cannot parse. -->
+		<InvalidDocblock>
+			<errorLevel type="suppress">
+				<directory name="vendor/php-stubs/" />
+			</errorLevel>
+		</InvalidDocblock>
+		<!-- Test classes initialize their properties in setUp() / set_up(). -->
+		<MissingConstructor>
+			<errorLevel type="suppress">
+				<directory name="tests/" />
+			</errorLevel>
+		</MissingConstructor>
 		<PossiblyUnusedMethod>
 			<errorLevel type="suppress">
-				<file name="inc/Telemetry/Telemetry.php" />
+				<directory name="tests/Mocks/" />
 			</errorLevel>
 		</PossiblyUnusedMethod>
-		<PossiblyUnusedParam>
-			<errorLevel type="suppress">
-				<file name="tests/Traits/ReflectionUtils.php" />
-			</errorLevel>
-		</PossiblyUnusedParam>
-		<UndefinedClass>
-			<errorLevel type="suppress">
-				<file name="inc/Telemetry/Telemetry.php" />
-			</errorLevel>
-		</UndefinedClass>
 		<UnusedClass>
 			<errorLevel type="suppress">
 				<directory name="tests/" />

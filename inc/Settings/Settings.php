@@ -103,7 +103,7 @@ final class Settings {
 	 *
 	 * @param mixed $input The submitted settings.
 	 * @return array{enable-vip-rtc: bool}
-	 * @psalm-suppress PossiblyUnusedMethod Psalm does not detect usage via register_setting.
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via register_setting.
 	 */
 	public static function sanitize_settings( mixed $input ): array {
 		$is_enabled = true;

@@ -31,7 +31,9 @@ final class AuthApiControllerTest extends WP_UnitTestCase {
 
 		$response = rest_convert_error_to_response( $error );
 		self::assertSame( 403, $response->get_status() );
-		self::assertSame( 403, $response->get_data()['data']['status'] );
+		$data = $response->get_data();
+		self::assertIsArray( $data );
+		self::assertSame( [ 'status' => 403 ], $data['data'] );
 	}
 
 	/**
@@ -49,6 +51,8 @@ final class AuthApiControllerTest extends WP_UnitTestCase {
 
 		$response = rest_convert_error_to_response( $error );
 		self::assertSame( 401, $response->get_status() );
-		self::assertSame( 401, $response->get_data()['data']['status'] );
+		$data = $response->get_data();
+		self::assertIsArray( $data );
+		self::assertSame( [ 'status' => 401 ], $data['data'] );
 	}
 }

@@ -117,7 +117,7 @@ final class RoomPresence {
 	/**
 	 * Number of users actively editing the post right now.
 	 *
-	 * @psalm-suppress PossiblyUnusedMethod Called by other plugins, e.g. VIP Workflows.
+	 * @api Called by other plugins, e.g. VIP Workflows.
 	 */
 	public static function count_users( int $post_id ): int {
 		return count( self::get_user_ids( $post_id ) );

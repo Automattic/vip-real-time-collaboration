@@ -13,6 +13,7 @@ final class TelemetryTest extends WP_UnitTestCase {
 	private string $plugin_path;
 	private MockObject $mock_telemetry;
 
+	#[\Override]
 	protected function setUp(): void {
 		parent::setUp();
 		$this->plugin_path = '/path/to/plugin';
