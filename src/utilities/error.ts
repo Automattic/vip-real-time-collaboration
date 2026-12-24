@@ -36,10 +36,16 @@ export function getErrorMessage( error: unknown, defaultMessage?: string ): stri
  * Map WordPress REST authorization responses from the token endpoint to the
  * sync error code that Gutenberg uses for its authentication message. Network
  * and other request failures do not have a trustworthy authorization status.
+ * Neither do non-JSON responses, such as an HTML 403 page from a firewall, which
+ * `apiFetch` reports as `invalid_json` with the HTTP status.
  */
 export function getTokenFetchErrorCode( error: unknown ): ConnectionError[ 'code' ] {
 	const data = error && typeof error === 'object' && 'data' in error ? error.data : null;
 	const status = data && typeof data === 'object' && 'status' in data ? data.status : undefined;
+
+	if ( error && typeof error === 'object' && 'code' in error && error.code === 'invalid_json' ) {
+		return 'unknown-error';
+	}
 
 	return status === 401 || status === 403 ? 'authentication-failed' : 'unknown-error';
 }

@@ -289,17 +289,16 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		destroyProvider( context );
 	} );
 
-	for ( const [ description, errorData, expectedErrorCode ] of [
-		[ '401 response', { status: 401 }, 'authentication-failed' ],
-		[ '403 response', { status: 403 }, 'authentication-failed' ],
-		[ '500 response', { status: 500 }, 'unknown-error' ],
-		[ 'malformed response', 'invalid-data', 'unknown-error' ],
+	for ( const [ description, errorFields, expectedErrorCode ] of [
+		[ '401 response', { data: { status: 401 } }, 'authentication-failed' ],
+		[ '403 response', { data: { status: 403 } }, 'authentication-failed' ],
+		[ 'HTML 403 response', { code: 'invalid_json', data: { status: 403 } }, 'unknown-error' ],
+		[ '500 response', { data: { status: 500 } }, 'unknown-error' ],
+		[ 'malformed response', { data: 'invalid-data' }, 'unknown-error' ],
 	] as const ) {
 		it( `maps a token ${ description } to ${ expectedErrorCode }`, async () => {
 			let finishBackoff = (): void => {};
-			const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-				data: errorData,
-			} );
+			const authorizationError = Object.assign( new Error( 'Authorization failed' ), errorFields );
 			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
 				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 				fetchToken: () => Promise.reject( authorizationError ),
