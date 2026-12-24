@@ -18,6 +18,7 @@ final class GutenbergPathTest extends TestCase {
 	private ?string $fixture_directory = null;
 	private ?string $symlink = null;
 
+	#[\Override]
 	public function tear_down(): void {
 		if ( null !== $this->symlink ) {
 			unlink( $this->symlink );

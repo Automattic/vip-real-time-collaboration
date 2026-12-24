@@ -12,11 +12,13 @@ use function remove_filter;
  */
 final class SettingsTest extends TestCase {
 	private static function is_gutenberg_rtc_experiment_enabled(): bool {
+		/** @psalm-suppress MixedAssignment */
 		$experiments = get_option( Settings::GUTENBERG_EXPERIMENTS_OPTION_NAME );
 
 		return is_array( $experiments ) && ! empty( $experiments[ Settings::GUTENBERG_RTC_EXPERIMENT_NAME ] );
 	}
 
+	#[\Override]
 	public function set_up(): void {
 		parent::set_up();
 

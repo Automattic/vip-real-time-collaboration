@@ -84,7 +84,7 @@ async function createProvider(
 
 async function createProviderFromCreator(
 	providerCreator: ProviderCreator,
-	objectId: string
+	objectId: string | null
 ): Promise< ProviderContext > {
 	const doc = new Yjs.Doc();
 	const awareness = new Awareness( doc );
@@ -165,6 +165,39 @@ function lastStatus( statuses: ConnectionStatus[] ): ConnectionStatus {
 }
 
 describe( 'createWebSocketConnection multiplex lifecycle', () => {
+	it( 'exports the active development room as JSON and a restorable Yjs update', async t => {
+		const originalEnv = process.env;
+		process.env = { ...originalEnv, NODE_ENV: 'development' };
+		t.after( () => {
+			process.env = originalEnv;
+		} );
+		const debug: VIPRTCConfig[ 'debug' ] = {};
+		Object.defineProperty( globalThis, 'window', {
+			configurable: true,
+			value: { VIP_RTC: { debug } },
+		} );
+		t.after( () => Reflect.deleteProperty( globalThis, 'window' ) );
+
+		const previous = await createProvider();
+		const current = await createProvider();
+		destroyProvider( previous );
+
+		const room = debug.documents?.get( 'site-1/postType/page-123' );
+		assert.ok( room );
+		const title = new Yjs.Text( 'Unsaved title' );
+		current.doc.getMap( 'document' ).set( 'title', title );
+		const expected = { title: 'Unsaved title' };
+		assert.deepStrictEqual( JSON.parse( JSON.stringify( room ) ), { document: expected } );
+
+		const restored = new Yjs.Doc();
+		Yjs.applyUpdate( restored, room.toUpdate() );
+		assert.deepStrictEqual( restored.getMap( 'document' ).toJSON(), expected );
+		restored.destroy();
+
+		destroyProvider( current );
+		assert.strictEqual( debug.documents?.size, 0 );
+	} );
+
 	it( 'returns the provider while transient token outages retry with exponential backoff', async () => {
 		mock.method( console, 'log', () => {} );
 		const backoffDelays: number[] = [];
@@ -544,6 +577,35 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		assert.ok( firstMessage.type === 'data' && firstMessage.payload.length > 0 );
 
 		destroyProvider( context );
+	} );
+
+	it( 'reports only connected post rooms on the heartbeat', async () => {
+		const sendHeartbeat = (): Record< string, unknown > => {
+			const data: Record< string, unknown > = {};
+			doAction( 'heartbeat.send', data );
+			return data;
+		};
+		assert.deepStrictEqual( sendHeartbeat(), {} );
+
+		// The rooms are not connected until the server acknowledges them.
+		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+			fetchToken: () => Promise.resolve( 'grant' ),
+		} );
+		const context = await createProviderFromCreator( providerCreator, '123' );
+		// A collection room has no post ID, so the heartbeat never reports it.
+		await createProviderFromCreator( providerCreator, null );
+		const physical = FakePhysicalWebSocket.instances[ 0 ];
+		assert.ok( physical );
+		physical.emitOpen();
+		assert.deepStrictEqual( sendHeartbeat(), {} );
+
+		acknowledgeInitialRoom( physical );
+		acknowledgeRoom( physical, 'site-1/postType/page-collection' );
+		assert.deepStrictEqual( sendHeartbeat(), { vip_rtc_rooms: [ 123 ] } );
+
+		destroyProvider( context );
+		assert.deepStrictEqual( sendHeartbeat(), {} );
 	} );
 
 	it( 'keeps the collaborator-limit error on retry until the server syncs', async () => {

@@ -309,17 +309,17 @@ describe( 'worker room backend', () => {
 const FAULTY_WORKER_PATH = join( __dirname, 'test-room-worker.ts' );
 
 interface WorkerLogRecord {
-	level: string;
-	event: string;
-	worker: string;
-	failures: number;
-	lost_room_connections: number;
-	error: { message: string };
+	rtc_level: string;
+	rtc_event: string;
+	rtc_worker: string;
+	rtc_failures: number;
+	rtc_lost_room_connections: number;
+	rtc_error: { message: string };
 }
 
 function parseLogRecords( lines: string[] ): WorkerLogRecord[] {
 	return lines
-		.filter( line => line.startsWith( '{"timestamp":' ) )
+		.filter( line => line.startsWith( '{"' ) )
 		.map( line => JSON.parse( line ) as WorkerLogRecord );
 }
 
@@ -438,11 +438,11 @@ describe( 'worker replacement', () => {
 
 			const records = parseLogRecords( logLines );
 			assert.strictEqual( records.length, 1 );
-			assert.strictEqual( records[ 0 ]?.event, event );
-			assert.strictEqual( records[ 0 ]?.worker, '0' );
-			assert.strictEqual( records[ 0 ]?.failures, 1 );
-			assert.strictEqual( records[ 0 ]?.lost_room_connections, 3 );
-			assert.match( records[ 0 ]?.error.message ?? '', errorPattern );
+			assert.strictEqual( records[ 0 ]?.rtc_event, event );
+			assert.strictEqual( records[ 0 ]?.rtc_worker, '0' );
+			assert.strictEqual( records[ 0 ]?.rtc_failures, 1 );
+			assert.strictEqual( records[ 0 ]?.rtc_lost_room_connections, 3 );
+			assert.match( records[ 0 ]?.rtc_error.message ?? '', errorPattern );
 			assert.strictEqual( await restartCount( reason ), restartsBefore + 1 );
 			assert.strictEqual( await restartCount( otherReason ), otherRestartsBefore );
 
@@ -465,7 +465,7 @@ describe( 'worker replacement', () => {
 
 		const records = parseLogRecords( child.stderr.split( '\n' ) );
 		assert.deepStrictEqual(
-			records.map( record => record.failures ),
+			records.map( record => record.rtc_failures ),
 			[ 1, 2, 3, 4, 5, 6 ]
 		);
 		assert.match( child.stderr, /Room worker 0 was restarted 5 times in \d+ ms and failed again/ );
@@ -486,7 +486,7 @@ describe( 'worker replacement', () => {
 		` );
 		assert.strictEqual( child.status, 0, child.stderr );
 		assert.deepStrictEqual(
-			parseLogRecords( child.stderr.split( '\n' ) ).map( record => record.failures ),
+			parseLogRecords( child.stderr.split( '\n' ) ).map( record => record.rtc_failures ),
 			[ 1, 1, 1, 1, 1, 1, 1, 1 ]
 		);
 	} );

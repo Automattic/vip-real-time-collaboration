@@ -16,7 +16,7 @@ export function logServerError(
 	level: 'error' | 'fatal',
 	event: string,
 	error: unknown,
-	context: Record< string, number | string > = {}
+	context: Record< `rtc_${ string }`, number | string > = {}
 ): void {
 	try {
 		// Do not serialize arbitrary error properties: they can contain requests or tokens.
@@ -33,16 +33,15 @@ export function logServerError(
 								? redactCredentials( error )
 								: 'A non-Error value was thrown',
 				  };
+		// The prefix keeps these field names apart from the fields of other services in a shared log store.
 		writeSync(
 			2,
 			JSON.stringify( {
-				timestamp: new Date().toISOString(),
-				level,
-				service: 'vip-rtc-websocket-server',
-				event,
-				pid: process.pid,
+				rtc_level: level,
+				rtc_event: event,
+				rtc_pid: process.pid,
 				...context,
-				error: details,
+				rtc_error: details,
 			} ) + '\n'
 		);
 	} catch {

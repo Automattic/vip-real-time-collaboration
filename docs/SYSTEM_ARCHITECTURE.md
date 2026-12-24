@@ -56,7 +56,8 @@ graph TB
     A --> C[CollaborationLimitModal]
     B --> D[WebSocketClient]
     D --> E[y-websocket provider]
-    D --> F[JWT Authentication]
+    D --> R[Reconnect]
+    R --> F[JWT Authentication]
     D --> G[Shared WebSocket adapter]
     G --> H[Multiplexed transport]
 ```
@@ -64,7 +65,10 @@ graph TB
 #### Key Components
 
 - **Provider registration** (`index.ts`): Replaces Gutenberg's default polling provider through the `sync.providers` filter
-- **WebSocket client** (`websocket-client.ts`): Creates authenticated Yjs providers and handles connection status, limits, and retry behavior
+- **WebSocket client** (`websocket-client.ts`): Creates an authenticated Yjs provider for each room and reports its connection status
+- **Reconnect** (`reconnect.ts`): Fetches connection tokens and reconnects with exponential backoff
+- **Room limit** (`room-limit.ts`): Enforces the per-room connection limit on the client
+- **Room presence** (`room-presence.ts`): Reports the connected post rooms on the WordPress heartbeat
 - **Shared WebSocket adapter** (`shared-websocket.ts`): Multiplexes all collaboration rooms on a page over one physical WebSocket
 - **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors, and the stop after repeated authentication failures
 - **Cryptographic utilities** (`utilities/crypto.ts`): Generates client identifiers, with a fallback for non-secure local development
@@ -104,7 +108,7 @@ graph TB
 - JWT authentication and connection security
 - Metrics collection and real-time message routing
 
-Server failures produce one JSON record per line on stderr. Filter on `service: vip-rtc-websocket-server` and `level: error` or `level: fatal`. Each record includes an event name, timestamp, process ID, and error message and stack when available.
+Server failures produce one JSON record per line on stderr. Filter on `rtc_level: error` or `rtc_level: fatal`. Other services can send the same field names, so also filter on a source field that the log collector sets and a sender cannot change. Every field name starts with `rtc_`. Each record includes an event name, process ID, and error message and stack when available.
 
 HTTP and metrics server error events use `error`. The WebSocket server runs in `noServer` mode and emits no `error` events of its own. Uncaught exceptions and fatal unhandled promise rejections use `fatal`. The logging hooks preserve Node's error handling and exit behavior. An unhandled server error can produce an `error` record followed by a `fatal` record and Node's default crash output. Routine client failures do not produce these records; existing connection metrics remain available.
 
@@ -224,13 +228,7 @@ Room failures stay scoped to the room: a `4004` or `4005` close stops or retries
 
 ## 6. Development Tools
 
-### 6.1 Y.js Inspector (`yjs-inspector/`)
-
-- Visual debugging tool for Y.js documents
-- Connection monitoring and state inspection
-- Development and testing support
-
-### 6.2 Build System
+### 6.1 Build System
 
 - **Webpack**: Asset compilation and bundling
 - **TypeScript**: Type-safe development

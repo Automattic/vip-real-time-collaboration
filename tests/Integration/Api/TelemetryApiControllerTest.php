@@ -13,11 +13,13 @@ use function wp_set_current_user;
 final class TelemetryApiControllerTest extends WP_UnitTestCase {
 	private TelemetryApiController $controller;
 
+	#[\Override]
 	protected function setUp(): void {
 		parent::setUp();
 		$this->controller = new TelemetryApiController();
 	}
 
+	#[\Override]
 	protected function tearDown(): void {
 		remove_all_actions( 'vip_real_time_collaboration_track_event' );
 		parent::tearDown();

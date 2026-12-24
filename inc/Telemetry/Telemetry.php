@@ -26,6 +26,7 @@ final class Telemetry {
 		}
 
 		if ( null === $telemetry && class_exists( '\Automattic\VIP\Telemetry\Telemetry' ) ) {
+			/** @var object $telemetry */
 			$telemetry = new \Automattic\VIP\Telemetry\Telemetry( self::EVENT_PREFIX, self::get_global_properties() );
 		}
 

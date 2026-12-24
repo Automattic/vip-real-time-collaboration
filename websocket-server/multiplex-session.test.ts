@@ -885,25 +885,22 @@ describe( 'MultiplexSession', () => {
 		physical.receive( syncStep1 );
 
 		const record = {
-			level: 'warn',
-			service: 'vip-rtc-websocket-server',
-			event: 'slow_message',
-			room,
-			type: 'sync_step1',
-			bytes: encodeMessage( syncStep1 ).byteLength,
-			duration_ms: 600,
-			room_connections: 1,
+			rtc_level: 'warn',
+			rtc_event: 'slow_message',
+			rtc_pid: process.pid,
+			rtc_room: room,
+			rtc_type: 'sync_step1',
+			rtc_bytes: encodeMessage( syncStep1 ).byteLength,
+			rtc_duration_ms: 600,
+			rtc_room_connections: 1,
 		};
 		const records = warn.mock.calls.map(
 			call => JSON.parse( String( call.arguments[ 0 ] ) ) as Record< string, unknown >
 		);
-		assert.deepStrictEqual(
-			records.map( ( { timestamp, pid, ...fields } ) => fields ),
-			[
-				{ ...record, suppressed: 0 },
-				{ ...record, suppressed: 1 },
-			]
-		);
+		assert.deepStrictEqual( records, [
+			{ ...record, rtc_suppressed: 0 },
+			{ ...record, rtc_suppressed: 1 },
+		] );
 		physical.close();
 	} );
 
@@ -928,8 +925,8 @@ describe( 'MultiplexSession', () => {
 			string,
 			unknown
 		>;
-		assert.strictEqual( record.type, 'unsubscribe' );
-		assert.strictEqual( record.room_connections, 1 );
+		assert.strictEqual( record.rtc_type, 'unsubscribe' );
+		assert.strictEqual( record.rtc_room_connections, 1 );
 		physical.close();
 	} );
 

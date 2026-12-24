@@ -19,7 +19,7 @@ use function rest_ensure_response;
  */
 final class TelemetryApiController extends WP_REST_Controller {
 	public function __construct() {
-		$this->namespace = RestApi::NAMESPACE;
+		$this->namespace = RestApi::REST_NAMESPACE;
 		$this->rest_base = '/telemetry/limit-dialog';
 		$this->schema = [];
 	}
@@ -44,7 +44,9 @@ final class TelemetryApiController extends WP_REST_Controller {
 	/**
 	 * Fire the plugin's telemetry action for the collaborator-limit dialog.
 	 *
-	 * @psalm-suppress PossiblyUnusedMethod
+	 * @param WP_REST_Request<array<string, mixed>> $_request Full details about the request.
+	 *
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via register_rest_route.
 	 */
 	public function record_limit_dialog_shown( WP_REST_Request $_request ): WP_REST_Response {
 		do_action( 'vip_real_time_collaboration_track_event', 'collaborator_limit_dialog_shown', [] );
@@ -56,7 +58,9 @@ final class TelemetryApiController extends WP_REST_Controller {
 	 * Only users who can edit posts can record this event — they're the only ones
 	 * who could have triggered the dialog in the editor in the first place.
 	 *
-	 * @psalm-suppress PossiblyUnusedMethod
+	 * @param WP_REST_Request<array<string, mixed>> $_request Full details about the request.
+	 *
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via register_rest_route.
 	 */
 	public function permissions_check( WP_REST_Request $_request ): bool|WP_Error {
 		if ( ! current_user_can( 'edit_posts' ) ) {

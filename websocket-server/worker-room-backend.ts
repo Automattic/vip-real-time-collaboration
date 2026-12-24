@@ -305,9 +305,9 @@ class RoomWorker {
 		this.failureTimes = this.failureTimes.filter( time => now - time < this.options.restartWindow );
 		this.failureTimes.push( now );
 		logServerError( 'error', event, error, {
-			worker: this.label,
-			failures: this.failureTimes.length,
-			lost_room_connections: lostConnections.length,
+			rtc_worker: this.label,
+			rtc_failures: this.failureTimes.length,
+			rtc_lost_room_connections: lostConnections.length,
 		} );
 		restartCounter.inc( {
 			worker: this.label,
@@ -415,7 +415,7 @@ export function createWorkerRoomBackend(
 		workerPath = join( __dirname, `room-worker${ extname( __filename ) }` ),
 	}: WorkerRoomBackendOptions = {}
 ): WorkerRoomBackend {
-	// REQUIRED OPERATOR WORK: wpvip-operator must not set --max-old-space-size in
+	// REQUIRED OPERATOR WORK: the deployment must not set --max-old-space-size in
 	// NODE_OPTIONS for a server that runs room workers. V8 applies that flag to
 	// each worker in place of the worker's own limit, so each of the heaps could
 	// grow to the size of the flag, and together they exceed the container

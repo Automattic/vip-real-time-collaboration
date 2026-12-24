@@ -6,6 +6,7 @@ use VIPRealTimeCollaboration\Auth\SyncPermissions;
 use WP_UnitTestCase;
 
 final class SyncPermissionsTest extends WP_UnitTestCase {
+	#[\Override]
 	public function set_up(): void {
 		parent::set_up();
 		add_filter( 'map_meta_cap', [ SyncPermissions::class, 'map_sync_capabilities' ], 10, 4 );

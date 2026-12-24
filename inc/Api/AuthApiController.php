@@ -15,7 +15,7 @@ use WP_Error;
  */
 final class AuthApiController extends WP_REST_Controller {
 	public function __construct() {
-		$this->namespace = RestApi::NAMESPACE;
+		$this->namespace = RestApi::REST_NAMESPACE;
 		$this->rest_base = '/websocket/auth';
 		$this->schema = [];
 	}
@@ -78,10 +78,10 @@ final class AuthApiController extends WP_REST_Controller {
 	/**
 	 * Get a WebSocket authentication token.
 	 *
-	 * @param WP_REST_Request $request Full details about the request.
+	 * @param WP_REST_Request<array<string, mixed>> $request Full details about the request.
 	 * @return WP_REST_Response|WP_Error Response object on success, or WP_Error object on failure.
 	 *
-	 * @psalm-suppress PossiblyUnusedMethod
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via register_rest_route.
 	 */
 	public function get_auth_token( WP_REST_Request $request ): WP_REST_Response|WP_Error {
 		$sync_object_type = $request->get_param( 'syncObjectType' );
@@ -142,10 +142,10 @@ final class AuthApiController extends WP_REST_Controller {
 	/**
 	 * Check if the current user has permission to get an auth token.
 	 *
-	 * @param WP_REST_Request $_request Full details about the request.
+	 * @param WP_REST_Request<array<string, mixed>> $_request Full details about the request.
 	 * @return bool|WP_Error True if the request has access, WP_Error object otherwise.
 	 *
-	 * @psalm-suppress PossiblyUnusedMethod
+	 * @psalm-suppress PossiblyUnusedReturnValue Psalm does not detect usage via register_rest_route.
 	 */
 	public function get_auth_token_permissions_check( WP_REST_Request $_request ): bool|WP_Error {
 		/**
