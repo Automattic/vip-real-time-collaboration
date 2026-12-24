@@ -9,7 +9,6 @@ import {
 	createConnect,
 	getBackoffDelayInMs,
 	MAX_RECONNECT_JITTER,
-	resumeAfterLogin,
 } from '@/reconnect';
 import { setupRoomClientLimit } from '@/room-limit';
 import { setupRoomPresence } from '@/room-presence';
@@ -33,7 +32,7 @@ import type {
 interface WebSocketConnectionDependencies {
 	PhysicalWebSocket?: typeof WebSocket;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
+	waitBeforeRetry?: ( delayInMs: number | null, signal?: AbortSignal ) => Promise< void >;
 }
 
 const defaultResult: ProviderCreatorResult = {
@@ -246,7 +245,7 @@ export function createWebSocketConnection(
 			};
 			provider.on( 'sync', handleSync );
 
-			// When returning to the tab, wake a stalled retry wait.
+			// When returning to the tab, wake a stalled or stopped retry wait.
 			const handleVisibilityChange = (): void => {
 				if ( document.visibilityState === 'visible' ) {
 					connectController.wakeRetry();
@@ -265,7 +264,6 @@ export function createWebSocketConnection(
 				disposed = true;
 				retryState.eligible = false;
 				connectController.cancelRetry();
-				resumeAfterLogin.delete( connectController.resume );
 				if ( typeof document !== 'undefined' ) {
 					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
@@ -295,7 +293,6 @@ export function createWebSocketConnection(
 					disposeProvider();
 				},
 			} );
-			resumeAfterLogin.add( connectController.resume );
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {

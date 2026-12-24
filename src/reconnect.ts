@@ -1,5 +1,4 @@
 import apiFetch from '@wordpress/api-fetch';
-import { addAction } from '@wordpress/hooks';
 import { __ } from '@wordpress/i18n';
 
 import { WEBSOCKET_PROVIDER_MAX_BACKOFF_IN_MS } from '@/utilities/config';
@@ -52,14 +51,18 @@ export const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
  */
 const MIN_VISIBLE_RETRY_GAP_MS = 2000;
 
-function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
+/**
+ * Wait for the delay, or until the signal aborts. With a `null` delay, only the
+ * signal ends the wait.
+ */
+function defaultWaitBeforeRetry( delayInMs: number | null, signal?: AbortSignal ): Promise< void > {
 	return new Promise( resolve => {
 		const finish = (): void => {
 			clearTimeout( timerId );
 			signal?.removeEventListener( 'abort', finish );
 			resolve();
 		};
-		const timerId = setTimeout( finish, delayInMs );
+		const timerId = delayInMs === null ? undefined : setTimeout( finish, delayInMs );
 		signal?.addEventListener( 'abort', finish, { once: true } );
 	} );
 }
@@ -86,7 +89,7 @@ interface ConnectOptions {
 	retryState: { attempts: number; eligible: boolean };
 	reconnectJitter: number;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
+	waitBeforeRetry?: ( delayInMs: number | null, signal?: AbortSignal ) => Promise< void >;
 	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ], willRetry: boolean ) => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
@@ -95,7 +98,6 @@ interface ConnectController {
 	connect: () => Promise< void >;
 	wakeRetry: () => void;
 	cancelRetry: () => void;
-	resume: () => void;
 }
 
 /**
@@ -117,23 +119,25 @@ export function createConnect( {
 	let hasAttemptedConnect = false;
 	let retryStartedAt = 0;
 	let retryAbort: AbortController | null = null;
-	let stoppedOnAuthDenial = false;
 
-	const connect = async (): Promise< void > => {
+	const connect = async ( autoRetry = true ): Promise< void > => {
 		if ( ! retryState.eligible || retryAbort !== null ) {
 			return;
 		}
-		stoppedOnAuthDenial = false;
 
 		if ( hasAttemptedConnect ) {
-			const backoffDelayInMs = getBackoffDelayInMs( retryState.attempts, reconnectJitter );
+			const delayInMs = autoRetry
+				? getBackoffDelayInMs( retryState.attempts, reconnectJitter )
+				: null;
 			logger.warn(
-				`Attempting to reconnect to WebSocket in ${ Math.floor( backoffDelayInMs / 1000 ) }s...`
+				delayInMs === null
+					? 'Stopped reconnecting to WebSocket until the user returns to the tab.'
+					: `Attempting to reconnect to WebSocket in ${ Math.floor( delayInMs / 1000 ) }s...`
 			);
 			retryStartedAt = Date.now();
 			retryAbort = new AbortController();
 			try {
-				await waitBeforeRetry( backoffDelayInMs, retryAbort.signal );
+				await waitBeforeRetry( delayInMs, retryAbort.signal );
 			} finally {
 				retryAbort = null;
 			}
@@ -158,16 +162,14 @@ export function createConnect( {
 			if ( retryState.eligible ) {
 				const errorCode = getTokenFetchErrorCode( error );
 				// Stop on an auth denial at the attempt that reveals Gutenberg's modal.
-				stoppedOnAuthDenial =
-					errorCode === 'authentication-failed' &&
-					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD;
+				// Returning to the tab then tries once more, in case the user logged in.
+				const willRetry =
+					errorCode !== 'authentication-failed' ||
+					retryState.attempts < BACKGROUND_RETRIES_FAILED_THRESHOLD;
 				// Token fetch failures do not trigger y-websocket's connection-close event.
-				onTokenFetchFailure( errorCode, ! stoppedOnAuthDenial );
-				if ( stoppedOnAuthDenial ) {
-					return;
-				}
+				onTokenFetchFailure( errorCode, willRetry );
 				// Keep the initial provider creation detached from a REST outage.
-				void connect().catch( () => {} );
+				void connect( willRetry ).catch( () => {} );
 			}
 			return;
 		}
@@ -202,26 +204,5 @@ export function createConnect( {
 		retryAbort?.abort();
 	};
 
-	// Try once, without a backoff, after the room stopped on an auth denial.
-	// `attempts` stays past the threshold, so another denial stops it again.
-	const resume = (): void => {
-		if ( ! stoppedOnAuthDenial ) {
-			return;
-		}
-		hasAttemptedConnect = false;
-		void connect().catch( () => {} );
-	};
-
-	return { connect, wakeRetry, cancelRetry, resume };
+	return { connect, wakeRetry, cancelRetry };
 }
-
-/**
- * The `resume` function of every room open on this page. After a new login,
- * including one in another tab, the next Heartbeat tick fails its stale nonce
- * and fires `heartbeat.nonces-expired`, so a room stopped on an auth denial
- * tries once more.
- */
-export const resumeAfterLogin = new Set< () => void >();
-addAction( 'heartbeat.nonces-expired', 'vip-rtc/resume-after-login', () => {
-	resumeAfterLogin.forEach( resume => resume() );
-} );
