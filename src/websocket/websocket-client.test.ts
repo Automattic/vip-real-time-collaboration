@@ -323,7 +323,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-			data: { status: 403 },
+			data: { status: 401 },
 		} );
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
@@ -375,8 +375,9 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		assert.strictEqual( fetchCount, 4 );
 		const stopped = lastStatus( context.statuses );
 		assert.strictEqual( stopped.status, 'disconnected' );
-		assert.strictEqual( stopped.error?.code, 'authentication-retries-stopped' );
+		assert.strictEqual( stopped.error?.code, 'authentication-failed' );
 		assert.ok( ! ( 'willAutoRetryInMs' in stopped ) );
+		assert.ok( ! ( 'backgroundRetriesFailed' in stopped ) );
 		assert.strictEqual(
 			finishBackoffs.length,
 			3,
@@ -438,7 +439,8 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		await Promise.resolve();
 		const stoppedAgain = lastStatus( context.statuses );
 		assert.strictEqual( stoppedAgain.status, 'disconnected' );
-		assert.strictEqual( stoppedAgain.error?.code, 'authentication-retries-stopped' );
+		assert.strictEqual( stoppedAgain.error?.code, 'authentication-failed' );
+		assert.ok( ! ( 'willAutoRetryInMs' in stoppedAgain ) );
 		assert.strictEqual( finishBackoffs.length, 3, 'a denied resume should not schedule a retry' );
 
 		doAction( 'heartbeat.nonces-expired' );

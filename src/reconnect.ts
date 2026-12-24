@@ -87,8 +87,7 @@ interface ConnectOptions {
 	reconnectJitter: number;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
 	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
-	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
-	onAuthRetriesStopped: () => void;
+	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ], willRetry: boolean ) => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
 
@@ -113,7 +112,6 @@ export function createConnect( {
 	fetchToken = fetchAuthToken,
 	waitBeforeRetry = defaultWaitBeforeRetry,
 	onTokenFetchFailure,
-	onAuthRetriesStopped,
 	onFatalConnectError,
 }: ConnectOptions ): ConnectController {
 	let hasAttemptedConnect = false;
@@ -159,18 +157,15 @@ export function createConnect( {
 			);
 			if ( retryState.eligible ) {
 				const errorCode = getTokenFetchErrorCode( error );
-				// Stop on an auth denial where Gutenberg would reveal its modal, so the
-				// plugin's modal shows the stop instead of a stale countdown.
-				if (
+				// Stop on an auth denial at the attempt that reveals Gutenberg's modal.
+				stoppedOnAuthDenial =
 					errorCode === 'authentication-failed' &&
-					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD
-				) {
-					stoppedOnAuthDenial = true;
-					onAuthRetriesStopped();
+					retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD;
+				// Token fetch failures do not trigger y-websocket's connection-close event.
+				onTokenFetchFailure( errorCode, ! stoppedOnAuthDenial );
+				if ( stoppedOnAuthDenial ) {
 					return;
 				}
-				// Token fetch failures do not trigger y-websocket's connection-close event.
-				onTokenFetchFailure( errorCode );
 				// Keep the initial provider creation detached from a REST outage.
 				void connect().catch( () => {} );
 			}

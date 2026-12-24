@@ -70,7 +70,7 @@ graph TB
 - **Room limit** (`room-limit.ts`): Enforces the per-room connection limit on the client
 - **Room presence** (`room-presence.ts`): Reports the connected post rooms on the WordPress heartbeat
 - **Shared WebSocket adapter** (`shared-websocket.ts`): Multiplexes all collaboration rooms on a page over one physical WebSocket
-- **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors, and the stop after repeated authentication failures
+- **Connection-limit modal** (`components/collaboration-limit-modal.tsx`): Handles VIP-specific collaborator and connection limit errors
 - **Cryptographic utilities** (`utilities/crypto.ts`): Generates client identifiers, with a fallback for non-secure local development
 - **Logging System** (`utilities/logger.ts`): Environment-based logging levels for performance monitoring and debugging
 

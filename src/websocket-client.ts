@@ -142,20 +142,16 @@ export function createWebSocketConnection(
 				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts, reconnectJitter ),
 				backgroundRetriesFailed: retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD,
 			} );
-			const handleTokenFetchFailure = ( errorCode: ConnectionError[ 'code' ] ): void => {
+			const handleTokenFetchFailure = (
+				errorCode: ConnectionError[ 'code' ],
+				willRetry: boolean
+			): void => {
 				hasConnectionError = true;
 				syncStatusEmitter.emit( {
 					status: 'disconnected',
 					error: new WebSocketError( errorCode ),
-					...getRetryStatusFields(),
-				} );
-			};
-			// Without retry metadata, Gutenberg leaves this error to the plugin's modal.
-			const handleAuthRetriesStopped = (): void => {
-				hasConnectionError = true;
-				syncStatusEmitter.emit( {
-					status: 'disconnected',
-					error: new WebSocketError( 'authentication-retries-stopped' ),
+					// Without retry fields, Gutenberg shows its modal at once.
+					...( willRetry ? getRetryStatusFields() : {} ),
 				} );
 			};
 
@@ -294,7 +290,6 @@ export function createWebSocketConnection(
 				fetchToken: dependencies.fetchToken,
 				waitBeforeRetry: dependencies.waitBeforeRetry,
 				onTokenFetchFailure: handleTokenFetchFailure,
-				onAuthRetriesStopped: handleAuthRetriesStopped,
 				onFatalConnectError: error => {
 					logger.critical( 'Fatal WebSocket connection failure', { error } );
 					disposeProvider();
