@@ -2,7 +2,7 @@
 
 /**
  * Plugin Name:       Derived Blocks
- * Description:       Two blocks where editing one safely updates a value in the other.
+ * Description:       A Recipe block that calculates its total prep time from its inner Step blocks.
  * Version:           1.0.0
  * Requires at least: 6.8
  * Requires PHP:      7.4

@@ -1,27 +1,26 @@
-# Derived blocks: updating one block from another
+# Derived values: calculate, don't store
 
-This code example shows how editing one block can update a value in another block without causing an update loop between peers during collaborative editing.
+This code example shows how one block can display a value derived from other blocks during collaborative editing, without storing that value in a synced attribute.
 
-## Product Price and Order Total
+## Recipe and Recipe Step
 
-This example registers two blocks. "Product Price" holds a price and a quantity. "Order Total" shows the total derived from them. Add one of each to a post, then edit the price or quantity.
-
-The example updates the first Order Total block it finds. To support several pairs in one post, link them explicitly, for example with a shared ID attribute on both blocks.
+This example registers two blocks. "Recipe" contains "Recipe Step" inner blocks, each with an instruction and a number of minutes. Recipe shows the total prep time, which is the sum of the minutes in its steps.
 
 ## Syncing
 
-A synced change from a peer reaches the editor as an ordinary attribute update. A block cannot tell whether an attribute changed because of a local edit or a remote one, so deriving a value in a `useEffect` hook would run on every peer:
+Each step's `minutes` attribute syncs automatically. The total is not an attribute, so it never syncs. It is calculated wherever it is shown:
 
-```js
-// Avoid: this runs on every peer, for local and remote changes.
-useEffect( () => {
-	updateBlockAttributes( orderTotalId, { total: price * quantity } );
-}, [ price, quantity ] );
-```
+- **In the editor**, Recipe reads its steps with `useSelect` and adds up their minutes during render. When any step changes, locally or from a peer, the total is recalculated.
+- **On the front end**, Recipe is a dynamic block. `render.php` adds up the minutes from the saved steps.
 
-This example avoids that in four ways:
+## Why not store the total?
 
-- **Only the person editing derives the value.** The calculation runs in the `onChange` handler, not in an effect.
-- **Both changes are made together.** `registry.batch()` groups the edit and the derived total.
-- **Repeating the calculation is harmless.** It depends only on price and quantity, and nothing is written if the total is already correct.
-- **Updates flow one way.** Order Total only displays its value. It never writes back to Product Price.
+Attributes merge independently, so a stored total can end up not matching the values it came from. Suppose a recipe has two 5-minute steps and stored a `totalMinutes` attribute of `10`:
+
+1. Alice changes the first step to `10` minutes, and the total in that editor becomes `15`.
+2. At roughly the same time, Bob changes the second step to `20` minutes, and the total in that editor becomes `25`.
+3. The changes merge. Both peers now have steps of `10` and `20` minutes, but a total of either `15` or `25`. The correct total is `30`.
+
+Calculating the total in an event handler does not prevent this, because the handler runs only for a local edit and neither peer recalculates after the merge. Updating the attribute in a `useEffect` hook is not a good fix either: it runs on every peer, so each one writes to the shared document in response to the others' changes.
+
+See [Storing derived values in synced attributes](../../docs/COMMON_ISSUES.md#storing-derived-values-in-synced-attributes) for general guidance.

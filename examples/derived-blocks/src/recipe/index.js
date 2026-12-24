@@ -8,7 +8,6 @@ import { registerBlockType } from '@wordpress/blocks';
  */
 import metadata from './block.json';
 import { Edit } from './edit';
-import './editor.css';
 import { Save } from './save';
 
 // Register the block.

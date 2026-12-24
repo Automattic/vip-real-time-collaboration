@@ -28,8 +28,8 @@ Displays a list of recent Wikipedia edits fetched from an external API, with a r
 
 **RTC concept:** To represent external data without storing it in block attributes, you can use an attribute as a signal. When one peer clicks refresh, the `lastUpdated` timestamp syncs to all peers. Each peer's `useEffect` hook detects this change and independently re-fetches the data from the external API.
 
-## [Product Price and Order Total](derived-blocks/) (Derived Values)
+## [Recipe](derived-blocks/) (Derived Values)
 
-Two blocks where editing the price or quantity in one updates the total shown in the other.
+A recipe made of step blocks, with a total prep time calculated from the minutes in each step.
 
-**RTC concept:** Derive values in event handlers, not in `useEffect`. A handler runs only for the person making the edit, while an effect would run on every peer and could cause repeated updates.
+**RTC concept:** Do not store a value in a synced attribute if it can be calculated from other synced state. Attributes merge independently, so a stored total can stop matching the values it came from. Calculate it during render in the editor, and in `render.php` on the front end.
