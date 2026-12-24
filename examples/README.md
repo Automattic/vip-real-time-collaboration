@@ -27,3 +27,9 @@ A simple text input that stores a subtitle in custom post meta rather than block
 Displays a list of recent Wikipedia edits fetched from an external API, with a refresh button to load the latest data.
 
 **RTC concept:** To represent external data without storing it in block attributes, you can use an attribute as a signal. When one peer clicks refresh, the `lastUpdated` timestamp syncs to all peers. Each peer's `useEffect` hook detects this change and independently re-fetches the data from the external API.
+
+## [Recipe](derived-blocks/) (Derived Values)
+
+A recipe made of step blocks, with a total prep time calculated from the minutes in each step.
+
+**RTC concept:** Do not store a value in a synced attribute if it can be calculated from other synced state. Attributes merge independently, so a stored total can stop matching the values it came from. Calculate it during render in the editor, and in `render.php` on the front end.
