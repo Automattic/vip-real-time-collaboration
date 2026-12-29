@@ -55,7 +55,7 @@ function getConnectionErrorMessage(
 		return {
 			title: __( "You've been logged out", 'vip-real-time-collaboration' ),
 			body: __(
-				'Editing is paused because your WordPress session has ended. Log in again in another tab, then come back to this tab to reconnect.',
+				'Editing is paused because your WordPress session has ended. Log in again to reconnect.',
 				'vip-real-time-collaboration'
 			),
 		};

@@ -127,7 +127,7 @@ export function createConnect( {
 				: null;
 			logger.warn(
 				delayInMs === null
-					? 'Stopped reconnecting to WebSocket until the user returns to the tab.'
+					? 'Stopped reconnecting to WebSocket until the user logs in or returns to the tab.'
 					: `Attempting to reconnect to WebSocket in ${ Math.floor( delayInMs / 1000 ) }s...`
 			);
 			retryStartedAt = Date.now();
@@ -158,7 +158,7 @@ export function createConnect( {
 			if ( retryState.eligible ) {
 				const errorCode = getTokenFetchErrorCode( error );
 				// Stop on an auth denial at the attempt that reveals the error modal.
-				// Returning to the tab then tries once more, in case the user logged in.
+				// A new login or a return to the tab then tries once more.
 				const willRetry =
 					errorCode === 'unknown-error' ||
 					retryState.attempts < BACKGROUND_RETRIES_FAILED_THRESHOLD;

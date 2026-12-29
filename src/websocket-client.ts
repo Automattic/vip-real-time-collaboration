@@ -1,6 +1,7 @@
 /**
  * External dependencies
  */
+import { addAction } from '@wordpress/hooks';
 import { WebsocketProvider, type WebsocketProviderOptions } from 'y-websocket';
 
 import { setupBackgroundAwarenessRenewal } from '@/background-awareness';
@@ -49,6 +50,15 @@ const logger = new Logger( 'websocket-client' );
  * throttle timers.
  */
 const MIN_STABLE_SYNC_MS = 2000;
+
+/**
+ * Ends the retry wait of every open room. A login in WordPress's popup does not
+ * leave the tab, but Heartbeat fires this action after it.
+ */
+const endRetryWaits = new Set< () => void >();
+addAction( 'heartbeat.nonces-expired', 'vip-rtc/retry-after-login', () => {
+	endRetryWaits.forEach( endRetryWait => endRetryWait() );
+} );
 
 /**
  * Function that creates a new WebSocket Connection.
@@ -263,6 +273,7 @@ export function createWebSocketConnection(
 				disposed = true;
 				retryState.eligible = false;
 				connectController.cancelRetry();
+				endRetryWaits.delete( connectController.cancelRetry );
 				if ( typeof document !== 'undefined' ) {
 					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
@@ -292,6 +303,7 @@ export function createWebSocketConnection(
 					disposeProvider();
 				},
 			} );
+			endRetryWaits.add( connectController.cancelRetry );
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {

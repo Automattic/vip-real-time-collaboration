@@ -383,7 +383,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		destroyProvider( context );
 	} );
 
-	it( 'tries once per return to the tab after an auth stop', async t => {
+	it( 'tries once per return to the tab or login after an auth stop', async t => {
 		t.mock.timers.enable( { apis: [ 'setTimeout', 'Date' ] } );
 		const fakeDoc = installFakeDocument();
 		// WordPress sends this error when the user is logged out.
@@ -424,15 +424,16 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			// Still denied: one try, then another stop.
 			const statusCount = context.statuses.length;
 			await returnToTab();
-			await advance( 60 * 60 * 1000 );
 			assert.strictEqual( authFetchCount, 5 );
 			assert.strictEqual( context.statuses.length, statusCount + 1 );
 			const stoppedAgain = lastStatus( context.statuses );
 			assert.strictEqual( stoppedAgain.status, 'disconnected' );
 			assert.strictEqual( stoppedAgain.error?.code, 'session-expired' );
+			assert.ok( ! ( 'willAutoRetryInMs' in stoppedAgain ) );
 
-			// Logged in again: the room connects.
-			await returnToTab();
+			// Logged in right after the stop, without leaving the tab: the room connects.
+			doAction( 'heartbeat.nonces-expired' );
+			await flush();
 			assert.strictEqual( authFetchCount, 6 );
 			assert.strictEqual( FakePhysicalWebSocket.instances.length, 1 );
 		} finally {
