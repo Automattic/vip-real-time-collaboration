@@ -15,7 +15,10 @@ import { submitUpgradeTicket, type UpgradeTicketContext } from '@/components/sub
 import { CUSTOM_MODAL_ERROR_CODES } from '@/constants/sync-errors';
 import { CAPABILITIES, CONTACT_AJAX, SUPPORT_EMAIL } from '@/utilities/config';
 import { Logger } from '@/utilities/logger';
-import { getCoreDataSelectors } from '@/utilities/sync-connection-status';
+import {
+	getCoreDataSelectors,
+	isCollaborationEnabledForCurrentPost,
+} from '@/utilities/sync-connection-status';
 
 import type { ConnectionErrorCode } from '@/types/sync';
 
@@ -48,6 +51,16 @@ function getConnectionErrorMessage(
 	errorCode: ConnectionErrorCode | undefined,
 	isAdmin: boolean
 ): ConnectionErrorMessage {
+	if ( errorCode === 'session-expired' ) {
+		return {
+			title: __( "You've been logged out", 'vip-real-time-collaboration' ),
+			body: __(
+				'Editing is paused because your WordPress session has ended. Log in again in another tab, then come back to this tab to reconnect.',
+				'vip-real-time-collaboration'
+			),
+		};
+	}
+
 	if ( errorCode === 'room-connection-limit-exceeded' ) {
 		// Client-side per-room connection cap. This yield is terminal — the
 		// client does not auto-reconnect — so the copy must not promise a retry.
@@ -107,6 +120,8 @@ export function CollaborationLimitModal() {
 		};
 	}, [] );
 
+	const isCollaborationEnabled = useSelect( isCollaborationEnabledForCurrentPost, [] );
+
 	const isAdmin = CAPABILITIES.manage_options === true;
 
 	const copyButtonRef = useCopyToClipboard< HTMLAnchorElement >( () => {
@@ -129,7 +144,12 @@ export function CollaborationLimitModal() {
 		}
 		if ( connectionStatus?.status === 'disconnected' ) {
 			const errorCode = connectionStatus.error?.code;
-			setShowModal( errorCode !== undefined && CUSTOM_MODAL_ERROR_CODES.includes( errorCode ) );
+			setShowModal(
+				errorCode !== undefined &&
+					CUSTOM_MODAL_ERROR_CODES.includes( errorCode ) &&
+					// `session-expired` sets this during its first retries, so wait until they stop.
+					connectionStatus.willAutoRetryInMs === undefined
+			);
 		}
 	}, [ connectionStatus ] );
 
@@ -153,7 +173,7 @@ export function CollaborationLimitModal() {
 		} );
 	}, [ showModal, isUpgradeLimit ] );
 
-	if ( ! showModal ) {
+	if ( ! showModal || ( errorCode === 'session-expired' && ! isCollaborationEnabled ) ) {
 		return null;
 	}
 

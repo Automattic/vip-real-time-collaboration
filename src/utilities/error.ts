@@ -42,9 +42,16 @@ export function getErrorMessage( error: unknown, defaultMessage?: string ): stri
 export function getTokenFetchErrorCode( error: unknown ): ConnectionError[ 'code' ] {
 	const data = error && typeof error === 'object' && 'data' in error ? error.data : null;
 	const status = data && typeof data === 'object' && 'status' in data ? data.status : undefined;
+	const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
 
-	if ( error && typeof error === 'object' && 'code' in error && error.code === 'invalid_json' ) {
+	if ( code === 'invalid_json' ) {
 		return 'unknown-error';
+	}
+
+	// `apiFetch` refreshes a stale nonce by itself, so this error means that the
+	// refresh failed too: the user is logged out.
+	if ( code === 'rest_cookie_invalid_nonce' ) {
+		return 'session-expired';
 	}
 
 	return status === 401 || status === 403 ? 'authentication-failed' : 'unknown-error';

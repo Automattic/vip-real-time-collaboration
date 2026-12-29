@@ -51,10 +51,6 @@ export const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
  */
 const MIN_VISIBLE_RETRY_GAP_MS = 2000;
 
-/**
- * Wait for the delay, or until the signal aborts. With a `null` delay, only the
- * signal ends the wait.
- */
 function defaultWaitBeforeRetry( delayInMs: number | null, signal?: AbortSignal ): Promise< void > {
 	return new Promise( resolve => {
 		const finish = (): void => {
@@ -161,10 +157,10 @@ export function createConnect( {
 			);
 			if ( retryState.eligible ) {
 				const errorCode = getTokenFetchErrorCode( error );
-				// Stop on an auth denial at the attempt that reveals Gutenberg's modal.
+				// Stop on an auth denial at the attempt that reveals the error modal.
 				// Returning to the tab then tries once more, in case the user logged in.
 				const willRetry =
-					errorCode !== 'authentication-failed' ||
+					errorCode === 'unknown-error' ||
 					retryState.attempts < BACKGROUND_RETRIES_FAILED_THRESHOLD;
 				// Token fetch failures do not trigger y-websocket's connection-close event.
 				onTokenFetchFailure( errorCode, willRetry );

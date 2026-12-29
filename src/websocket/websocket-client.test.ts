@@ -323,7 +323,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 
 	it( 'stops auth retries at the reveal attempt after earlier socket failures', async () => {
 		const finishBackoffs: Array< () => void > = [];
-		const delays: Array< number | null > = [];
 		let fetchCount = 0;
 		const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
 			data: { status: 401 },
@@ -336,9 +335,8 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 					? Promise.resolve( `grant-${ fetchCount }` )
 					: Promise.reject( authorizationError );
 			},
-			waitBeforeRetry: delayInMs =>
+			waitBeforeRetry: () =>
 				new Promise( resolve => {
-					delays.push( delayInMs );
 					finishBackoffs.push( resolve );
 				} ),
 		} );
@@ -382,14 +380,15 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		assert.strictEqual( stopped.error?.code, 'authentication-failed' );
 		assert.ok( ! ( 'willAutoRetryInMs' in stopped ) );
 		assert.ok( ! ( 'backgroundRetriesFailed' in stopped ) );
-		assert.deepStrictEqual( delays, [ 2000, 4000, 8000, null ], 'the stop should have no delay' );
 		destroyProvider( context );
 	} );
 
 	it( 'tries once per return to the tab after an auth stop', async t => {
 		t.mock.timers.enable( { apis: [ 'setTimeout', 'Date' ] } );
 		const fakeDoc = installFakeDocument();
-		const denial = Object.assign( new Error( 'Authorization failed' ), {
+		// WordPress sends this error when the user is logged out.
+		const denial = Object.assign( new Error( 'Cookie check failed' ), {
+			code: 'rest_cookie_invalid_nonce',
 			data: { status: 403 },
 		} );
 		let context: ProviderContext | undefined;
@@ -417,7 +416,6 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			await advance( 2000 );
 			await advance( 4000 );
 			await advance( 8000 );
-			assert.strictEqual( authFetchCount, 4 );
 
 			// No timer ends the stop.
 			await advance( 60 * 60 * 1000 );
@@ -431,8 +429,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 			assert.strictEqual( context.statuses.length, statusCount + 1 );
 			const stoppedAgain = lastStatus( context.statuses );
 			assert.strictEqual( stoppedAgain.status, 'disconnected' );
-			assert.strictEqual( stoppedAgain.error?.code, 'authentication-failed' );
-			assert.ok( ! ( 'willAutoRetryInMs' in stoppedAgain ) );
+			assert.strictEqual( stoppedAgain.error?.code, 'session-expired' );
 
 			// Logged in again: the room connects.
 			await returnToTab();

@@ -149,7 +149,6 @@ export function createWebSocketConnection(
 				syncStatusEmitter.emit( {
 					status: 'disconnected',
 					error: new WebSocketError( errorCode ),
-					// Without retry fields, Gutenberg shows its modal at once.
 					...( willRetry ? getRetryStatusFields() : {} ),
 				} );
 			};
