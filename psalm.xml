@@ -50,17 +50,25 @@
 				<directory name="vendor/php-stubs/" />
 			</errorLevel>
 		</InvalidDocblock>
-		<!-- Test classes initialize their properties in setUp() / set_up(). -->
-		<MissingConstructor>
-			<errorLevel type="suppress">
-				<directory name="tests/" />
-			</errorLevel>
-		</MissingConstructor>
 		<PossiblyUnusedMethod>
 			<errorLevel type="suppress">
 				<directory name="tests/Mocks/" />
 			</errorLevel>
 		</PossiblyUnusedMethod>
+		<!--
+			The WordPress test stub declares a deprecated $factory property.
+			Our tests use factory() and initialize their own fixtures in setUp() or set_up().
+		-->
+		<PropertyNotSetInConstructor>
+			<errorLevel type="suppress">
+				<referencedProperty name="WP_UnitTestCase_Base::$factory" />
+				<referencedProperty name="VIPRealTimeCollaboration\Tests\Integration\Api\TelemetryApiControllerTest::$controller" />
+				<referencedProperty name="VIPRealTimeCollaboration\Tests\Integration\Presence\RoomPresenceTest::$post_id" />
+				<referencedProperty name="VIPRealTimeCollaboration\Tests\Integration\Presence\RoomPresenceTest::$editor_id" />
+				<referencedProperty name="VIPRealTimeCollaboration\Tests\Integration\Telemetry\TelemetryTest::$plugin_path" />
+				<referencedProperty name="VIPRealTimeCollaboration\Tests\Integration\Telemetry\TelemetryTest::$mock_telemetry" />
+			</errorLevel>
+		</PropertyNotSetInConstructor>
 		<UnusedClass>
 			<errorLevel type="suppress">
 				<directory name="tests/" />
