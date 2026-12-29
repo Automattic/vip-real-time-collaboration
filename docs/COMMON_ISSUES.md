@@ -198,6 +198,42 @@ The `query` object describes the shape of each element in the array. Each key is
 
 See the [checklist example](../examples/block-attributes-block/) for a working implementation.
 
+# Storing derived values in synced attributes
+
+If a value can be calculated from other state, such as block attributes or data in a store, do not save it in a synced attribute. Like [copying a value to local component state](#copying-the-value-to-local-component-state), this creates a second copy that can stop matching the original.
+
+## The problem
+
+Block attributes merge independently. Consider a block that stores `price`, `quantity`, and a `total` calculated from them:
+
+```js
+// 🚫 Stores a derived value in a synced attribute.
+const onPriceChange = price => setAttributes( { price, total: price * quantity } );
+const onQuantityChange = quantity => setAttributes( { quantity, total: price * quantity } );
+```
+
+Two users start with price `5`, quantity `2`, and total `10`:
+
+1. Alice sets the price to `10`, and the total in that editor becomes `20`.
+2. At roughly the same time, Bob sets the quantity to `3`, and the total in that editor becomes `15`.
+3. The changes merge. Both peers now have price `10` and quantity `3`, but a total of either `20` or `15`. The correct total is `30`.
+
+The event handlers run only for local edits, so neither peer recalculates after the merge. The total stays wrong until someone edits the price or quantity again.
+
+## The fix: calculate the value where it is used
+
+- **From the block's own attributes:** calculate it during render.
+
+  ```js
+  // ✅ Always matches the merged attributes.
+  const total = attributes.price * attributes.quantity;
+  ```
+
+- **From other blocks, in the editor:** read their attributes with `useSelect` and calculate the value from them. [Block context](https://developer.wordpress.org/block-editor/reference-guides/block-api/block-context/) can also pass a parent block's attributes to its inner blocks.
+- **On the front end:** use a dynamic block and calculate the value in `render.php`.
+
+See the [recipe example](../examples/derived-blocks/) for a working implementation.
+
 # Custom post meta values not present in the store
 
 The post meta must be [registered](https://developer.wordpress.org/reference/functions/register_meta/) with the `show_in_rest` argument set to `true`. This makes the meta available in the REST API, which is used by the block editor.

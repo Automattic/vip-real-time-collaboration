@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schemas.wp.org/trunk/block.json",
+  "apiVersion": 3,
+  "name": "example/recipe-step",
+  "version": "0.1.0",
+  "title": "Recipe Step",
+  "category": "text",
+  "icon": "editor-ol",
+  "description": "One step of a recipe, with the time it takes.",
+  "parent": [ "example/recipe" ],
+  "attributes": {
+    "instruction": {
+      "type": "rich-text",
+      "source": "rich-text",
+      "selector": ".recipe-step__instruction"
+    },
+    "minutes": { "type": "integer", "default": 0 }
+  },
+  "supports": {
+    "html": false
+  },
+  "textdomain": "example-derived-blocks",
+  "editorScript": "file:./index.js"
+}
