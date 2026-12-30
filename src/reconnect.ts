@@ -51,14 +51,14 @@ export const BACKGROUND_RETRIES_FAILED_THRESHOLD = 4;
  */
 const MIN_VISIBLE_RETRY_GAP_MS = 2000;
 
-function defaultWaitBeforeRetry( delayInMs: number, signal?: AbortSignal ): Promise< void > {
+function defaultWaitBeforeRetry( delayInMs: number | null, signal?: AbortSignal ): Promise< void > {
 	return new Promise( resolve => {
 		const finish = (): void => {
 			clearTimeout( timerId );
 			signal?.removeEventListener( 'abort', finish );
 			resolve();
 		};
-		const timerId = setTimeout( finish, delayInMs );
+		const timerId = delayInMs === null ? undefined : setTimeout( finish, delayInMs );
 		signal?.addEventListener( 'abort', finish, { once: true } );
 	} );
 }
@@ -85,8 +85,8 @@ interface ConnectOptions {
 	retryState: { attempts: number; eligible: boolean };
 	reconnectJitter: number;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
-	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ] ) => void;
+	waitBeforeRetry?: ( delayInMs: number | null, signal?: AbortSignal ) => Promise< void >;
+	onTokenFetchFailure: ( errorCode: ConnectionError[ 'code' ], willRetry: boolean ) => void;
 	onFatalConnectError: ( error: unknown ) => void;
 }
 
@@ -116,20 +116,24 @@ export function createConnect( {
 	let retryStartedAt = 0;
 	let retryAbort: AbortController | null = null;
 
-	const connect = async (): Promise< void > => {
+	const connect = async ( autoRetry = true ): Promise< void > => {
 		if ( ! retryState.eligible || retryAbort !== null ) {
 			return;
 		}
 
 		if ( hasAttemptedConnect ) {
-			const backoffDelayInMs = getBackoffDelayInMs( retryState.attempts, reconnectJitter );
+			const delayInMs = autoRetry
+				? getBackoffDelayInMs( retryState.attempts, reconnectJitter )
+				: null;
 			logger.warn(
-				`Attempting to reconnect to WebSocket in ${ Math.floor( backoffDelayInMs / 1000 ) }s...`
+				delayInMs === null
+					? 'Stopped reconnecting to WebSocket until the user logs in or returns to the tab.'
+					: `Attempting to reconnect to WebSocket in ${ Math.floor( delayInMs / 1000 ) }s...`
 			);
 			retryStartedAt = Date.now();
 			retryAbort = new AbortController();
 			try {
-				await waitBeforeRetry( backoffDelayInMs, retryAbort.signal );
+				await waitBeforeRetry( delayInMs, retryAbort.signal );
 			} finally {
 				retryAbort = null;
 			}
@@ -152,10 +156,16 @@ export function createConnect( {
 				) }: ${ getErrorMessage( error ) }`
 			);
 			if ( retryState.eligible ) {
+				const errorCode = getTokenFetchErrorCode( error );
+				// Stop on an auth denial at the attempt that reveals the error modal.
+				// A new login or a return to the tab then tries once more.
+				const willRetry =
+					errorCode === 'unknown-error' ||
+					retryState.attempts < BACKGROUND_RETRIES_FAILED_THRESHOLD;
 				// Token fetch failures do not trigger y-websocket's connection-close event.
-				onTokenFetchFailure( getTokenFetchErrorCode( error ) );
+				onTokenFetchFailure( errorCode, willRetry );
 				// Keep the initial provider creation detached from a REST outage.
-				void connect().catch( () => {} );
+				void connect( willRetry ).catch( () => {} );
 			}
 			return;
 		}

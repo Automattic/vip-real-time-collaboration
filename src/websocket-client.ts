@@ -1,6 +1,7 @@
 /**
  * External dependencies
  */
+import { addAction } from '@wordpress/hooks';
 import { WebsocketProvider, type WebsocketProviderOptions } from 'y-websocket';
 
 import { setupBackgroundAwarenessRenewal } from '@/background-awareness';
@@ -32,7 +33,7 @@ import type {
 interface WebSocketConnectionDependencies {
 	PhysicalWebSocket?: typeof WebSocket;
 	fetchToken?: ( syncObjectType: string, syncObjectId: string ) => Promise< string >;
-	waitBeforeRetry?: ( delayInMs: number, signal?: AbortSignal ) => Promise< void >;
+	waitBeforeRetry?: ( delayInMs: number | null, signal?: AbortSignal ) => Promise< void >;
 }
 
 const defaultResult: ProviderCreatorResult = {
@@ -49,6 +50,15 @@ const logger = new Logger( 'websocket-client' );
  * throttle timers.
  */
 const MIN_STABLE_SYNC_MS = 2000;
+
+/**
+ * Ends the retry wait of every open room. A login in WordPress's popup does not
+ * leave the tab, but Heartbeat fires this action after it.
+ */
+const endRetryWaits = new Set< () => void >();
+addAction( 'heartbeat.nonces-expired', 'vip-rtc/retry-after-login', () => {
+	endRetryWaits.forEach( endRetryWait => endRetryWait() );
+} );
 
 /**
  * Function that creates a new WebSocket Connection.
@@ -141,12 +151,15 @@ export function createWebSocketConnection(
 				willAutoRetryInMs: getBackoffDelayInMs( retryState.attempts, reconnectJitter ),
 				backgroundRetriesFailed: retryState.attempts >= BACKGROUND_RETRIES_FAILED_THRESHOLD,
 			} );
-			const handleTokenFetchFailure = ( errorCode: ConnectionError[ 'code' ] ): void => {
+			const handleTokenFetchFailure = (
+				errorCode: ConnectionError[ 'code' ],
+				willRetry: boolean
+			): void => {
 				hasConnectionError = true;
 				syncStatusEmitter.emit( {
 					status: 'disconnected',
 					error: new WebSocketError( errorCode ),
-					...getRetryStatusFields(),
+					...( willRetry ? getRetryStatusFields() : {} ),
 				} );
 			};
 
@@ -241,7 +254,7 @@ export function createWebSocketConnection(
 			};
 			provider.on( 'sync', handleSync );
 
-			// When returning to the tab, wake a stalled retry wait.
+			// When returning to the tab, wake a stalled or stopped retry wait.
 			const handleVisibilityChange = (): void => {
 				if ( document.visibilityState === 'visible' ) {
 					connectController.wakeRetry();
@@ -260,6 +273,7 @@ export function createWebSocketConnection(
 				disposed = true;
 				retryState.eligible = false;
 				connectController.cancelRetry();
+				endRetryWaits.delete( connectController.cancelRetry );
 				if ( typeof document !== 'undefined' ) {
 					document.removeEventListener( 'visibilitychange', handleVisibilityChange );
 				}
@@ -289,6 +303,7 @@ export function createWebSocketConnection(
 					disposeProvider();
 				},
 			} );
+			endRetryWaits.add( connectController.cancelRetry );
 
 			// Provide some debugging functions in development mode.
 			if ( isDevelopment() ) {

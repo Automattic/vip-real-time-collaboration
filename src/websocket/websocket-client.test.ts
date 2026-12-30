@@ -68,7 +68,10 @@ afterEach( () => {
 } );
 
 async function createProvider(
-	waitBeforeRetry: ( delayInMs: number, signal?: AbortSignal ) => Promise< void > = async () => {},
+	waitBeforeRetry: (
+		delayInMs: number | null,
+		signal?: AbortSignal
+	) => Promise< void > = async () => {},
 	PhysicalWebSocket: typeof WebSocket = FakePhysicalWebSocket as unknown as typeof WebSocket
 ): Promise< ProviderContext > {
 	const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
@@ -200,7 +203,7 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 
 	it( 'returns the provider while transient token outages retry with exponential backoff', async () => {
 		mock.method( console, 'log', () => {} );
-		const backoffDelays: number[] = [];
+		const backoffDelays: Array< number | null > = [];
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
@@ -286,17 +289,16 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		destroyProvider( context );
 	} );
 
-	for ( const [ description, errorData, expectedErrorCode ] of [
-		[ '401 response', { status: 401 }, 'authentication-failed' ],
-		[ '403 response', { status: 403 }, 'authentication-failed' ],
-		[ '500 response', { status: 500 }, 'unknown-error' ],
-		[ 'malformed response', 'invalid-data', 'unknown-error' ],
+	for ( const [ description, errorFields, expectedErrorCode ] of [
+		[ '401 response', { data: { status: 401 } }, 'authentication-failed' ],
+		[ '403 response', { data: { status: 403 } }, 'authentication-failed' ],
+		[ 'HTML 403 response', { code: 'invalid_json', data: { status: 403 } }, 'unknown-error' ],
+		[ '500 response', { data: { status: 500 } }, 'unknown-error' ],
+		[ 'malformed response', { data: 'invalid-data' }, 'unknown-error' ],
 	] as const ) {
 		it( `maps a token ${ description } to ${ expectedErrorCode }`, async () => {
 			let finishBackoff = (): void => {};
-			const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-				data: errorData,
-			} );
+			const authorizationError = Object.assign( new Error( 'Authorization failed' ), errorFields );
 			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
 				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
 				fetchToken: () => Promise.reject( authorizationError ),
@@ -319,58 +321,11 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		} );
 	}
 
-	for ( const statusCode of [ 401, 403 ] ) {
-		it( `continues background retries after repeated token ${ statusCode } responses`, async () => {
-			const finishBackoffs: Array< () => void > = [];
-			let fetchCount = 0;
-			const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-				data: { status: statusCode },
-			} );
-			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
-				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
-				fetchToken: () => {
-					fetchCount += 1;
-					return Promise.reject( authorizationError );
-				},
-				waitBeforeRetry: () =>
-					new Promise( resolve => {
-						finishBackoffs.push( resolve );
-					} ),
-			} );
-
-			const context = await createProviderFromCreator( providerCreator, '123' );
-			const firstBackoff = finishBackoffs[ 0 ];
-			assert.ok( firstBackoff );
-			firstBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-			const secondBackoff = finishBackoffs[ 1 ];
-			assert.ok( secondBackoff );
-			secondBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-			const thirdBackoff = finishBackoffs[ 2 ];
-			assert.ok( thirdBackoff );
-			thirdBackoff();
-			await Promise.resolve();
-			await Promise.resolve();
-
-			const failure = lastStatus( context.statuses );
-			assert.strictEqual( failure.status, 'disconnected' );
-			assert.strictEqual( failure.error?.code, 'authentication-failed' );
-			assert.strictEqual( failure.backgroundRetriesFailed, true );
-			assert.strictEqual( failure.willAutoRetryInMs, 15000 );
-			assert.strictEqual( fetchCount, 4 );
-			assert.strictEqual( finishBackoffs.length, 4 );
-			destroyProvider( context );
-		} );
-	}
-
-	it( 'keeps retrying auth errors after earlier socket failures', async () => {
+	it( 'stops auth retries at the reveal attempt after earlier socket failures', async () => {
 		const finishBackoffs: Array< () => void > = [];
 		let fetchCount = 0;
 		const authorizationError = Object.assign( new Error( 'Authorization failed' ), {
-			data: { status: 403 },
+			data: { status: 401 },
 		} );
 		const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
 			PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
@@ -413,8 +368,81 @@ describe( 'createWebSocketConnection multiplex lifecycle', () => {
 		const authFailure = lastStatus( context.statuses );
 		assert.strictEqual( authFailure.status, 'disconnected' );
 		assert.strictEqual( authFailure.error?.code, 'authentication-failed' );
-		assert.ok( finishBackoffs[ 2 ], 'the auth denial should still schedule a retry' );
+		const thirdBackoff = finishBackoffs[ 2 ];
+		assert.ok( thirdBackoff, 'a denial before the reveal attempt should still schedule a retry' );
+		thirdBackoff();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		assert.strictEqual( fetchCount, 4 );
+		const stopped = lastStatus( context.statuses );
+		assert.strictEqual( stopped.status, 'disconnected' );
+		assert.strictEqual( stopped.error?.code, 'authentication-failed' );
+		assert.ok( ! ( 'willAutoRetryInMs' in stopped ) );
+		assert.ok( ! ( 'backgroundRetriesFailed' in stopped ) );
 		destroyProvider( context );
+	} );
+
+	it( 'tries once per return to the tab or login after an auth stop', async t => {
+		t.mock.timers.enable( { apis: [ 'setTimeout', 'Date' ] } );
+		const fakeDoc = installFakeDocument();
+		// WordPress sends this error when the user is logged out.
+		const denial = Object.assign( new Error( 'Cookie check failed' ), {
+			code: 'rest_cookie_invalid_nonce',
+			data: { status: 403 },
+		} );
+		let context: ProviderContext | undefined;
+		const flush = (): Promise< void > => new Promise( resolve => setImmediate( resolve ) );
+		const advance = async ( timeInMs: number ): Promise< void > => {
+			t.mock.timers.tick( timeInMs );
+			await flush();
+		};
+		const returnToTab = async (): Promise< void > => {
+			fakeDoc.document.setVisibility( 'hidden' );
+			t.mock.timers.tick( 2000 );
+			fakeDoc.document.setVisibility( 'visible' );
+			await flush();
+		};
+		try {
+			// Omit waitBeforeRetry so this exercises the real wait.
+			const providerCreator = createWebSocketConnection( 'wss://example.test/_ws/', {
+				PhysicalWebSocket: FakePhysicalWebSocket as unknown as typeof WebSocket,
+				fetchToken: () => {
+					authFetchCount += 1;
+					return authFetchCount <= 5 ? Promise.reject( denial ) : Promise.resolve( 'fresh-grant' );
+				},
+			} );
+			context = await createProviderFromCreator( providerCreator, '123' );
+			await advance( 2000 );
+			await advance( 4000 );
+			await advance( 8000 );
+
+			// No timer ends the stop.
+			await advance( 60 * 60 * 1000 );
+			assert.strictEqual( authFetchCount, 4 );
+
+			// Still denied: one try, then another stop.
+			const statusCount = context.statuses.length;
+			await returnToTab();
+			assert.strictEqual( authFetchCount, 5 );
+			assert.strictEqual( context.statuses.length, statusCount + 1 );
+			const stoppedAgain = lastStatus( context.statuses );
+			assert.strictEqual( stoppedAgain.status, 'disconnected' );
+			assert.strictEqual( stoppedAgain.error?.code, 'session-expired' );
+			assert.ok( ! ( 'willAutoRetryInMs' in stoppedAgain ) );
+
+			// Logged in right after the stop, without leaving the tab: the room connects.
+			doAction( 'heartbeat.nonces-expired' );
+			await flush();
+			assert.strictEqual( authFetchCount, 6 );
+			assert.strictEqual( FakePhysicalWebSocket.instances.length, 1 );
+		} finally {
+			if ( context !== undefined ) {
+				destroyProvider( context );
+			}
+			fakeDoc.restore();
+			t.mock.timers.reset();
+		}
 	} );
 
 	it( 'keeps a token failure visible until the recovered room syncs', async () => {

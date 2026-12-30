@@ -17,7 +17,8 @@ type WordPressConnectionError = NonNullable< DisconnectedStatus[ 'error' ] >;
 export type ConnectionErrorCode =
 	| `${ WordPressConnectionError[ 'code' ] }`
 	| 'collaborator-limit-exceeded'
-	| 'room-connection-limit-exceeded';
+	| 'room-connection-limit-exceeded'
+	| 'session-expired';
 
 export interface ConnectionError extends Error {
 	code: ConnectionErrorCode;

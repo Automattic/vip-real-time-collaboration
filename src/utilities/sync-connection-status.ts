@@ -34,3 +34,14 @@ export function getCoreDataSelectors( selectFn: SelectFunction ): CoreDataSelect
 		return publicSelectors;
 	}
 }
+
+/**
+ * Gutenberg hides its own sync error modal when this is false. Another room, such
+ * as a collection, can still be disconnected then.
+ */
+export function isCollaborationEnabledForCurrentPost( selectFn: SelectFunction ): boolean {
+	const editorSelectors = unlock< { isCollaborationEnabledForCurrentPost: () => boolean } >(
+		selectFn( 'core/editor' )
+	);
+	return editorSelectors.isCollaborationEnabledForCurrentPost();
+}
